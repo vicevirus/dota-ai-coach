@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self'; script-src 'self'; connect-src http://127.0.0.1:3456"
+    />
+    <title>Dota AI Coach Overlay</title>
+  </head>
+  <body>
+    <main id="overlay" class="overlay is-connecting" data-urgency="normal" aria-live="polite">
+      <div class="accent-rail" aria-hidden="true">
+        <span class="rail-core"></span>
+      </div>
+
+      <section class="panel">
+        <header class="header">
+          <div class="identity">
+            <span class="mark" aria-hidden="true"><i></i></span>
+            <span class="title">LIVE COACH</span>
+            <span id="mode" class="mode">CONNECTING</span>
+          </div>
+          <div class="telemetry">
+            <span id="hero" class="hero"></span>
+            <span id="connection" class="connection"><i></i><b>OFFLINE</b></span>
+          </div>
+        </header>
+
+        <div class="content">
+          <div id="thinking" class="thinking" hidden>
+            <span></span><span></span><span></span>
+            <b>READING THE FIGHT</b>
+          </div>
+          <p id="advice" class="advice">Waiting for Dota…</p>
+          <p id="action" class="action">Start the coach, then enter a match.</p>
+        </div>
+
+        <footer class="footer">
+          <div id="priority" class="priority"><i></i><span>STANDBY</span></div>
+          <div class="timeline" aria-hidden="true"><span id="timeline-fill"></span></div>
+          <span id="horizon" class="horizon">—</span>
+        </footer>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

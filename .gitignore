@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+data/ai-settings*.json
+data/captures/*.ndjson
+data/captures/latest.json
+data/replays/
+data/replay-tapes/
+dist-desktop/
+dist-overlay/
+dist-setup/
+*.log

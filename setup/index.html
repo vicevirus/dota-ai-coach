@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'" />
+    <title>Dota AI Coach — AI Setup</title>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <div class="brand"><span class="brand-mark"><i></i></span><span>DOTA AI COACH</span></div>
+        <div class="headline">
+          <div>
+            <p class="eyebrow">CONTROL PLANE / AI</p>
+            <h1>Connect your coach</h1>
+            <p class="lede">Choose the model that reads the draft and makes live decisions. Credentials stay encrypted on this PC.</p>
+          </div>
+          <div class="status-chip"><i></i><span>LOCAL SETUP</span></div>
+        </div>
+      </header>
+
+      <form id="settings-form" class="settings" novalidate>
+        <section class="field-block">
+          <div class="field-heading"><span class="step">01</span><div><label for="provider">AI provider</label><p>Use your existing OMP login or connect an API directly.</p></div></div>
+          <div class="select-wrap"><select id="provider" name="provider"></select></div>
+          <p id="provider-note" class="field-note"></p>
+        </section>
+
+        <section class="field-block two-column">
+          <div>
+            <div class="field-heading compact"><span class="step">02</span><div><label for="model">Model</label><p id="model-hint">Provider model ID</p></div></div>
+            <input id="model" name="model" type="text" maxlength="160" autocomplete="off" spellcheck="false" placeholder="Model ID" />
+          </div>
+          <div>
+            <div class="field-heading compact"><span class="step">03</span><div><label for="thinking">Thinking</label><p>Low is fastest for live play.</p></div></div>
+            <div class="select-wrap"><select id="thinking" name="thinking"></select></div>
+          </div>
+        </section>
+
+        <section id="key-section" class="field-block">
+          <div class="field-heading"><span class="step">04</span><div><label for="api-key">API key</label><p id="key-hint">Stored with Windows credential encryption.</p></div></div>
+          <div class="secret-wrap">
+            <input id="api-key" name="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste API key" />
+            <button id="reveal-key" class="reveal" type="button" aria-label="Show API key">SHOW</button>
+          </div>
+        </section>
+
+        <div id="message" class="message" role="status" aria-live="polite" hidden></div>
+
+        <footer class="actions">
+          <div class="privacy"><i></i><span>Keys never enter project files or the browser renderer.</span></div>
+          <button id="save" class="primary" type="submit"><span>SAVE &amp; START COACH</span><b>→</b></button>
+        </footer>
+      </form>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

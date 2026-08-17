@@ -1,0 +1,42 @@
+{
+  "name": "dota-ai-coach",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "app": "bun run desktop:build && bun run desktop/launch.ts",
+    "setup": "bun run desktop:build && bun run desktop/launch.ts --setup",
+    "coach": "bun run src/live-server.ts",
+    "knowledge:update": "bun run scripts/update-knowledge.ts",
+    "knowledge:validate": "bun run scripts/validate-knowledge.ts",
+    "knowledge:compare": "bun run scripts/compare-knowledge.ts",
+    "check": "tsc -p tsconfig.json",
+    "capture": "node src/capture-server.ts",
+    "capture:bun": "bun run src/capture-server.ts",
+    "replay": "node src/replay-capture.ts",
+    "simulate": "node src/simulate-match.ts",
+    "desktop:build": "vite build --config overlay/vite.config.ts && vite build --config setup/vite.config.ts && bun build desktop/main.ts --target=node --format=esm --external=electron --outfile=dist-desktop/main.js && bun build desktop/preload.ts --target=node --format=cjs --external=electron --outfile=dist-desktop/preload.js",
+    "overlay:build": "vite build --config overlay/vite.config.ts",
+    "overlay:preview": "vite --config overlay/vite.config.ts --host 127.0.0.1",
+    "setup:preview": "vite --config setup/vite.config.ts --host 127.0.0.1",
+    "test": "node --test test/state.test.ts test/events.test.ts test/replay.test.ts test/scheduler.test.ts test/live-runtime.test.ts test/ai-settings.test.ts && bun test test/knowledge.test.ts"
+  },
+  "engines": {
+    "bun": ">=1.3.14",
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@deademx/dota2": "^3.4.1",
+    "@oh-my-pi/pi-coding-agent": "^17.3.5",
+    "fastify": "^5.12.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "@types/node": "^26.2.0",
+    "electron": "^43.4.0",
+    "typescript": "^7.0.2",
+    "vdf-parser": "^1.2.1",
+    "vite": "^8.2.1",
+    "vpk-tools": "^1.0.3"
+  }
+}

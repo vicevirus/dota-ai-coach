@@ -1,0 +1,310 @@
+import {
+  abilitySchema,
+  heroSchema,
+  itemSchema,
+  playerSchema,
+  type GsiAbility,
+  type GsiEvent,
+  type GsiDraft,
+  type GsiDraftTeam,
+  type GsiItem,
+  type GsiMinimapObject,
+} from "../gsi/schemas.ts";
+import type { RawGameState } from "./raw-store.ts";
+
+export interface SemanticAbilityState {
+  slot: string;
+  name: string;
+  level: number;
+  canCast: boolean;
+  passive: boolean;
+  cooldownSeconds: number;
+  maxCooldownSeconds?: number;
+  charges?: number;
+  maxCharges?: number;
+  ultimate: boolean;
+}
+
+export interface SemanticItemState {
+  ownerPath: string;
+  slot: string;
+  name: string;
+  canCast?: boolean;
+  cooldownSeconds?: number;
+  charges?: number;
+}
+
+export interface VisibleMinimapHero {
+  name: string;
+  team?: number;
+  x?: number;
+  y?: number;
+}
+
+export interface SemanticDraftEntry {
+  type: "pick" | "ban";
+  team: 2 | 3;
+  order: number;
+  hero: string;
+  internalName?: string;
+  heroId?: number;
+}
+
+export interface SemanticDraftState {
+  activeTeam?: number;
+  isPick?: boolean;
+  remainingSeconds?: number;
+  radiantBonusSeconds?: number;
+  direBonusSeconds?: number;
+  homeTeam?: 2 | 3;
+  picks: SemanticDraftEntry[];
+  bans: SemanticDraftEntry[];
+}
+
+export interface SemanticGameState {
+  version: number;
+  map: {
+    name?: string;
+    matchId?: string;
+    gameTime?: number;
+    clockTime?: number;
+    state?: string;
+    paused: boolean;
+    isDaytime?: boolean;
+    radiantScore?: number;
+    direScore?: number;
+  };
+  me: {
+    hero: string;
+    internalName: string;
+    team?: number;
+    facet?: number;
+    level: number;
+    alive: boolean;
+    respawnSeconds: number;
+    hp: number;
+    maxHp: number;
+    hpPct: number;
+    mana: number;
+    maxMana: number;
+    manaPct: number;
+    position?: { x: number; y: number };
+    statuses: string[];
+    gold?: number;
+    netWorth?: number;
+    kills?: number;
+    deaths?: number;
+    assists?: number;
+    lastHits?: number;
+    abilities: SemanticAbilityState[];
+    items: SemanticItemState[];
+  };
+  visibleMinimapHeroes: VisibleMinimapHero[];
+  minimapObjectCount: number;
+  sourceEvents: GsiEvent[];
+  draft?: SemanticDraftState;
+}
+
+const statusFields = [
+  "silenced",
+  "stunned",
+  "disarmed",
+  "magicimmune",
+  "hexed",
+  "muted",
+  "break",
+  "smoked",
+  "has_debuff",
+] as const;
+
+function percentage(current: number | undefined, maximum: number | undefined, supplied: number | undefined): number {
+  if (supplied !== undefined) return Math.min(100, Math.max(0, supplied));
+  if (current === undefined || maximum === undefined || maximum <= 0) return 0;
+  return Math.min(100, Math.max(0, current / maximum * 100));
+}
+
+function displayName(internalName: string): string {
+  return internalName.replace(/^npc_dota_hero_/, "").replaceAll("_", " ");
+}
+
+function teamNumber(teamName: string | undefined): number | undefined {
+  if (teamName === "radiant") return 2;
+  if (teamName === "dire") return 3;
+  return undefined;
+}
+
+function normalizeAbilities(input: Record<string, unknown> | undefined): SemanticAbilityState[] {
+  if (!input) return [];
+
+  const result: SemanticAbilityState[] = [];
+  for (const [slot, value] of Object.entries(input)) {
+    const parsed = abilitySchema.safeParse(value);
+    if (!parsed.success) continue;
+    const ability: GsiAbility = parsed.data;
+    result.push({
+      slot,
+      name: ability.name,
+      level: ability.level ?? 0,
+      canCast: ability.can_cast ?? false,
+      passive: ability.passive ?? false,
+      cooldownSeconds: ability.cooldown ?? 0,
+      maxCooldownSeconds: ability.max_cooldown,
+      charges: ability.charges,
+      maxCharges: ability.max_charges,
+      ultimate: ability.ultimate ?? false,
+    });
+  }
+  return result;
+}
+
+function normalizeItems(input: Record<string, unknown> | undefined): SemanticItemState[] {
+  if (!input) return [];
+  const result: SemanticItemState[] = [];
+
+  function visit(record: Record<string, unknown>, ownerPath: string): void {
+    for (const [slot, value] of Object.entries(record)) {
+      const parsed = itemSchema.safeParse(value);
+      if (parsed.success) {
+        const item: GsiItem = parsed.data;
+        if (item.name !== "empty") {
+          result.push({
+            ownerPath,
+            slot,
+            name: item.name,
+            canCast: item.can_cast,
+            cooldownSeconds: item.cooldown,
+            charges: item.charges ?? item.item_charges ?? item.ability_charges,
+          });
+        }
+        continue;
+      }
+
+      if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        visit(value as Record<string, unknown>, ownerPath === "local" ? slot : `${ownerPath}.${slot}`);
+      }
+    }
+  }
+
+  visit(input, "local");
+  return result;
+}
+
+function normalizeVisibleHeroes(input: Record<string, GsiMinimapObject> | undefined): VisibleMinimapHero[] {
+  if (!input) return [];
+  const heroes: VisibleMinimapHero[] = [];
+  for (const value of Object.values(input)) {
+    if (!value.name?.startsWith("npc_dota_hero_")) continue;
+    if (value.name === "npc_dota_hero_target_dummy") continue;
+    heroes.push({
+      name: displayName(value.name),
+      team: value.team,
+      x: value.xpos,
+      y: value.ypos,
+    });
+  }
+  return heroes;
+}
+
+function draftEntries(team: 2 | 3, input: GsiDraftTeam | undefined): SemanticDraftEntry[] {
+  if (!input) return [];
+  const partial = new Map<string, { type: "pick" | "ban"; order: number; internalName?: string; heroId?: number }>();
+  for (const [key, value] of Object.entries(input)) {
+    const match = /^(pick|ban)(\d+)_(class|id)$/.exec(key);
+    if (!match) continue;
+    const type = match[1] as "pick" | "ban";
+    const order = Number.parseInt(match[2]!, 10);
+    const field = match[3]!;
+    const entryKey = `${type}:${order}`;
+    const entry = partial.get(entryKey) ?? { type, order };
+    if (field === "class" && typeof value === "string" && value.length > 0) entry.internalName = value;
+    if (field === "id" && typeof value === "number") entry.heroId = value;
+    partial.set(entryKey, entry);
+  }
+
+  return [...partial.values()]
+    .filter((entry) => entry.internalName || entry.heroId !== undefined)
+    .map((entry) => ({
+      ...entry,
+      team,
+      hero: entry.internalName ? displayName(entry.internalName) : `hero ${entry.heroId}`,
+    }))
+    .sort((left, right) => left.order - right.order);
+}
+
+function normalizeDraft(input: GsiDraft | undefined): SemanticDraftState | undefined {
+  if (!input || Object.keys(input).length === 0) return undefined;
+  const entries = [...draftEntries(2, input.team2), ...draftEntries(3, input.team3)];
+  const hasDraftSignal = entries.length > 0 || input.activeteam !== undefined || input.pick !== undefined;
+  if (!hasDraftSignal) return undefined;
+  return {
+    activeTeam: input.activeteam,
+    isPick: input.pick,
+    remainingSeconds: input.activeteam_time_remaining,
+    radiantBonusSeconds: input.radiant_bonus_time,
+    direBonusSeconds: input.dire_bonus_time,
+    homeTeam: input.team2?.home_team ? 2 : input.team3?.home_team ? 3 : undefined,
+    picks: entries.filter((entry) => entry.type === "pick"),
+    bans: entries.filter((entry) => entry.type === "ban"),
+  };
+}
+
+export function normalizeGameState(
+  raw: Readonly<RawGameState>,
+  version: number,
+  draftOverride?: SemanticDraftState,
+): SemanticGameState | undefined {
+  const playerResult = playerSchema.safeParse(raw.player);
+  const player = playerResult.success ? playerResult.data : undefined;
+  const nativeDraft = normalizeDraft(raw.draft);
+  const draft = nativeDraft ?? draftOverride;
+  const inHeroSelection = raw.map?.game_state === "DOTA_GAMERULES_STATE_HERO_SELECTION";
+  const parsedHero = heroSchema.safeParse(raw.hero);
+  const hero = parsedHero.success ? parsedHero.data : undefined;
+  const internalName = hero?.name;
+  if ((!internalName || hero.alive === undefined) && (!inHeroSelection || !draft)) return undefined;
+  const minimap = raw.minimap;
+
+  return {
+    version,
+    map: {
+      name: raw.map?.name,
+      matchId: raw.map?.matchid,
+      gameTime: raw.map?.game_time,
+      clockTime: raw.map?.clock_time,
+      state: raw.map?.game_state,
+      paused: raw.map?.paused ?? false,
+      isDaytime: raw.map?.daytime,
+      radiantScore: raw.map?.radiant_score,
+      direScore: raw.map?.dire_score,
+    },
+    me: {
+      hero: internalName ? displayName(internalName) : "unselected",
+      internalName: internalName ?? "",
+      team: teamNumber(player?.team_name),
+      facet: hero?.facet,
+      level: hero?.level ?? 0,
+      alive: hero?.alive ?? false,
+      respawnSeconds: hero?.respawn_seconds ?? 0,
+      hp: hero?.health ?? 0,
+      maxHp: hero?.max_health ?? 0,
+      hpPct: percentage(hero?.health, hero?.max_health, hero?.health_percent),
+      mana: hero?.mana ?? 0,
+      maxMana: hero?.max_mana ?? 0,
+      manaPct: percentage(hero?.mana, hero?.max_mana, hero?.mana_percent),
+      position: hero?.xpos !== undefined && hero.ypos !== undefined ? { x: hero.xpos, y: hero.ypos } : undefined,
+      statuses: hero ? statusFields.filter((field) => hero[field] === true) : [],
+      gold: player?.gold,
+      netWorth: player?.net_worth,
+      kills: player?.kills,
+      deaths: player?.deaths,
+      assists: player?.assists,
+      lastHits: player?.last_hits,
+      abilities: normalizeAbilities(raw.abilities),
+      items: normalizeItems(raw.items),
+    },
+    visibleMinimapHeroes: normalizeVisibleHeroes(minimap),
+    minimapObjectCount: minimap ? Object.keys(minimap).length : 0,
+    sourceEvents: raw.events ?? [],
+    draft: inHeroSelection ? draft : undefined,
+  };
+}
