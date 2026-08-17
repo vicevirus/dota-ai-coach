@@ -41,10 +41,19 @@ try {
     heroAbilityLinks: count("SELECT COUNT(*) AS count FROM hero_abilities"),
     items: count("SELECT COUNT(*) AS count FROM items"),
     heroMechanics: count("SELECT COUNT(*) AS count FROM hero_mechanics"),
+    popularItemCandidates: count("SELECT COUNT(*) AS count FROM hero_popular_items"),
+    candidateHeroes: count("SELECT COUNT(DISTINCT hero_id) AS count FROM hero_popular_items"),
   };
   const abilityCoverage = database.query<CoverageRow, []>("SELECT COUNT(*) AS total, COUNT(description) AS described FROM abilities").get();
   const itemCoverage = database.query<CoverageRow, []>("SELECT COUNT(*) AS total, COUNT(description) AS described FROM items").get();
   const talentLinks = count("SELECT COUNT(*) AS count FROM hero_abilities WHERE ability_name LIKE 'special_bonus_%'");
+  const candidatePatchMismatches = count(`
+    SELECT COUNT(*) AS count
+    FROM hero_popular_items hpi
+    JOIN heroes h ON h.id = hpi.hero_id
+    JOIN items i ON i.id = hpi.item_id
+    WHERE hpi.patch <> h.patch OR hpi.patch <> i.patch OR hpi.patch <> '${expected.patch.replaceAll("'", "''")}'
+  `);
 
   requireCondition(counts.heroes >= 120, `Hero coverage too low: ${counts.heroes}`);
   requireCondition(counts.abilities >= 500, `Ability coverage too low: ${counts.abilities}`);
@@ -54,6 +63,9 @@ try {
   requireCondition(talentLinks === 0, "Talent entries must not inflate live hero context");
   requireCondition((abilityCoverage?.described ?? 0) / (abilityCoverage?.total ?? 1) >= 0.95, "Ability description coverage below 95%");
   requireCondition((itemCoverage?.described ?? 0) / (itemCoverage?.total ?? 1) >= 0.65, "Item description coverage below 65%");
+  requireCondition(counts.popularItemCandidates > 0, "No current-patch hero item candidates found");
+  requireCondition(counts.candidateHeroes > 0, "No heroes have current-patch item candidates");
+  requireCondition(candidatePatchMismatches === 0, `${candidatePatchMismatches} item candidates do not belong to the current patch database`);
 
   console.log("DOTA_KNOWLEDGE_VALID", JSON.stringify({
     patch,

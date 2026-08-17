@@ -172,7 +172,7 @@ export const eventSchema = z.object({
   sender_player_id: z.number().optional(),
   receiver_player_id: z.number().optional(),
   tip_amount: z.number().optional(),
-  team: z.number().optional(),
+  team: z.union([z.number(), z.string()]).optional(),
   bounty_value: z.number().optional(),
   team_gold: z.number().optional(),
 }).passthrough();

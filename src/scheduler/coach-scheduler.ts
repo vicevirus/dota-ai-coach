@@ -1,10 +1,13 @@
 import { performance } from "node:perf_hooks";
+import { routeEvent } from "../events/routing.ts";
 import { priorityRank, type DetectedGameEvent, type EventPriority } from "../events/types.ts";
 import type { SemanticGameState } from "../state/normalize.ts";
 import {
   coachDecisionSchema,
   type CoachDecision,
   type CoachInferenceEngine,
+  type CoachInferenceResult,
+  type CoachInferenceUsage,
   type CoachPhase,
   type CoachInferenceRequest,
   type CoachTrigger,
@@ -17,6 +20,8 @@ export interface CoachSchedulerOptions {
   matchId: string;
   onDecision: (decision: PublishedCoachDecision) => void;
   onRejected?: (response: RejectedCoachResponse) => void;
+  onPlanInvalidated?: (reason: string) => void;
+  now?: () => number;
   onTextDelta?: (requestId: string, delta: string) => void;
 }
 
@@ -32,18 +37,32 @@ export interface CoachSchedulerStatus {
   activeRequest?: { requestId: string; priority: EventPriority; stateVersion: number };
   pendingRequest?: { priority: EventPriority; stateVersion: number; reason: string };
   currentPlan?: CurrentPlan;
+  usage: CoachInferenceUsage & { requestCount: number };
 }
 
-function parseDecision(raw: string, urgent: boolean): CoachDecision {
+function parseDecision(raw: string, state: SemanticGameState, combatReadiness?: CoachInferenceResult["combatReadiness"]): CoachDecision {
   const trimmed = raw.trim();
   const withoutFence = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   const firstBrace = withoutFence.indexOf("{");
   const lastBrace = withoutFence.lastIndexOf("}");
   if (firstBrace < 0 || lastBrace < firstBrace) throw new Error("Model response did not contain a JSON object");
   const parsed = coachDecisionSchema.parse(JSON.parse(withoutFence.slice(firstBrace, lastBrace + 1)));
-  const wordLimit = urgent ? 8 : 16;
   const words = parsed.speak.trim() ? parsed.speak.trim().split(/\s+/) : [];
-  if (words.length > wordLimit) throw new Error(`Spoken response exceeded ${wordLimit} words`);
+  if (words.length > 16) throw new Error("Spoken response exceeded 16 words");
+  if (parsed.decision === "NO_CHANGE" && parsed.speak !== "") throw new Error("NO_CHANGE must have an empty spoken response");
+  if (state.draft) {
+    if (parsed.threat || parsed.opportunity || parsed.itemPlan) throw new Error("Draft responses must set live-only fields to null");
+  } else {
+    if (parsed.decision !== "NO_CHANGE" && (parsed.horizonSeconds < 10 || parsed.horizonSeconds > 30)) {
+      throw new Error("Live strategic horizon must be between 10 and 30 seconds");
+    }
+    if (parsed.opportunity?.confidence === "strong") {
+      throw new Error("Strong opportunity requires current target survivability and nearby-support facts");
+    }
+    if (parsed.decision === "FIGHT" && combatReadiness?.fightReadiness === "not_ready") {
+      throw new Error("Fight decision conflicts with combat-readiness assessment");
+    }
+  }
   return parsed;
 }
 
@@ -59,8 +78,31 @@ function phaseFor(state: SemanticGameState): CoachPhase {
   return state.draft ? "draft" : "live";
 }
 
+function draftSignature(state: SemanticGameState): string | undefined {
+  if (!state.draft) return undefined;
+  const entries = [...state.draft.picks, ...state.draft.bans]
+    .sort((left, right) => left.type.localeCompare(right.type) || left.team - right.team || left.order - right.order)
+    .map((entry) => [entry.type, entry.team, entry.order, entry.internalName ?? entry.hero, entry.heroId ?? null]);
+  return JSON.stringify([state.draft.activeTeam ?? null, state.draft.isPick ?? null, entries]);
+}
+
+function canonicalName(value: string): string {
+  return value.toLowerCase().replace(/^item_/, "").replace(/[^a-z0-9]+/g, "");
+}
+
+function ownsItem(state: SemanticGameState, itemName: string | undefined): boolean {
+  if (!itemName) return false;
+  const expected = canonicalName(itemName);
+  return state.me.items.some((item) => item.ownerPath === "local" && canonicalName(item.name) === expected);
+}
+
+function sameHero(left: string | null | undefined, right: unknown): boolean {
+  return typeof right === "string" && left !== null && left !== undefined && canonicalName(left) === canonicalName(right);
+}
+
 export class CoachScheduler {
   readonly #engine: CoachInferenceEngine;
+  readonly #now: () => number;
   readonly #options: CoachSchedulerOptions;
   #state: SemanticGameState | undefined;
   #previousState: SemanticGameState | undefined;
@@ -69,12 +111,27 @@ export class CoachScheduler {
   #pending: CoachTrigger | undefined;
   #currentPlan: CurrentPlan | undefined;
   #latestCriticalVersion = 0;
+  #lastP3Evaluation: { completedAtMs: number; horizonSeconds: number } | undefined;
+  #lastEvaluatedDraftSignature: string | undefined;
+  #lastDraftAttempt: { signature: string; attemptedAtMs: number } | undefined;
   #requestSequence = 0;
   #disposed = false;
+  readonly #usage: CoachInferenceUsage & { requestCount: number } = {
+    requestCount: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+    costUsd: 0,
+    premiumRequests: 0,
+  };
 
   constructor(engine: CoachInferenceEngine, options: CoachSchedulerOptions) {
     this.#engine = engine;
     this.#options = options;
+    this.#now = options.now ?? (() => performance.now());
   }
 
   get status(): CoachSchedulerStatus {
@@ -91,20 +148,62 @@ export class CoachScheduler {
         reason: this.#pending.reason,
       } : undefined,
       currentPlan: this.#currentPlan,
+      usage: { ...this.#usage },
     };
   }
 
   observe(state: SemanticGameState, events: readonly DetectedGameEvent[]): void {
     if (this.#disposed) return;
     if (this.#state && state.version <= this.#state.version) throw new RangeError(`State version must increase: ${state.version} <= ${this.#state.version}`);
-    if (this.#state && phaseFor(this.#state) !== phaseFor(state)) this.#currentPlan = undefined;
+    const previousPhase = this.#state ? phaseFor(this.#state) : undefined;
+    const previousDraftSignature = this.#state ? draftSignature(this.#state) : undefined;
+    if (previousPhase && previousPhase !== phaseFor(state)) this.#currentPlan = undefined;
     this.#previousState = this.#state;
     this.#state = state;
 
-    const priority = highestPriority(events);
-    if (!priority || priority === "P3") return;
-    if (priority === "P0" || state.draft) this.#latestCriticalVersion = state.version;
-    const relevantEvents = events.filter((event) => event.priority === priority);
+    let plannedItemEvent: DetectedGameEvent | undefined;
+    if (this.#currentPlan?.itemPlan) {
+      plannedItemEvent = events.find((event) =>
+        event.kind === "ITEM_ADDED"
+        && typeof event.facts.item === "string"
+        && canonicalName(event.facts.item) === canonicalName(this.#currentPlan!.itemPlan!.nextItem)
+      );
+      if (plannedItemEvent || ownsItem(state, this.#currentPlan.itemPlan.nextItem)) {
+        const item = this.#currentPlan.itemPlan.nextItem;
+        this.#currentPlan = undefined;
+        this.#options.onPlanInvalidated?.(`${item} acquired; reassessing the next item and route.`);
+      }
+    }
+
+    const deadThreat = events.find((event) =>
+      event.kind === "ENEMY_DIED"
+      && (
+        sameHero(this.#currentPlan?.threat?.hero, event.facts.hero)
+        || sameHero(this.#currentPlan?.opportunity?.hero, event.facts.hero)
+      )
+    );
+    if (deadThreat) {
+      const hero = typeof deadThreat.facts.hero === "string" ? deadThreat.facts.hero : "Threat";
+      this.#currentPlan = undefined;
+      this.#options.onPlanInvalidated?.(`${hero} died; reassessing the fight and rotation.`);
+    }
+
+    if (state.draft) {
+      const signature = draftSignature(state);
+      if (signature !== previousDraftSignature) this.#latestCriticalVersion = state.version;
+      this.#requestDraftEvaluation(events);
+      return;
+    }
+
+    const p0Events = events.filter((event) => event.priority === "P0");
+    if (p0Events.length > 0) {
+      this.#latestCriticalVersion = state.version;
+      this.#abortActiveMacro(state.version);
+    }
+    const strategicEvents = events.filter((event) => routeEvent(event).requestStrategic || event === plannedItemEvent);
+    const priority = highestPriority(strategicEvents);
+    if (!priority) return;
+    const relevantEvents = strategicEvents.filter((event) => event.priority === priority);
     this.request({
       priority,
       reason: relevantEvents.map((event) => event.summary).join("; "),
@@ -113,9 +212,9 @@ export class CoachScheduler {
     });
   }
 
-  request(trigger: CoachTrigger): void {
-    if (this.#disposed || !this.#state) return;
-    if (trigger.priority === "P3" && (this.#active || this.#pending)) return;
+  request(trigger: CoachTrigger): boolean {
+    if (this.#disposed || !this.#state) return false;
+    if (trigger.priority === "P3" && (this.#active || this.#pending)) return false;
 
     if (this.#active) {
       this.#queue(trigger);
@@ -125,21 +224,25 @@ export class CoachScheduler {
           this.#reject(this.#active?.requestId ?? "unknown", this.#active?.stateVersion ?? trigger.stateVersion, "failed", `Abort failed: ${String(error)}`);
         });
       }
-      return;
+      return true;
     }
 
     this.#start(trigger);
+    return true;
   }
 
   requestPeriodic(): void {
     if (!this.#state) return;
-    if (!this.#state.draft && this.#currentPlan) {
-      const ageMs = performance.now() - this.#currentPlan.createdAtMs;
-      const reconsiderAfterMs = Math.min(45_000, Math.max(15_000, this.#currentPlan.horizonSeconds * 1_000));
+    if (this.#state.draft) {
+      this.#requestDraftEvaluation([]);
+      return;
+    }
+    if (this.#lastP3Evaluation) {
+      const ageMs = this.#now() - this.#lastP3Evaluation.completedAtMs;
+      const reconsiderAfterMs = Math.min(30_000, Math.max(15_000, this.#lastP3Evaluation.horizonSeconds * 1_000));
       if (ageMs < reconsiderAfterMs) return;
     }
-    const reason = this.#state.draft ? "Draft recommendation" : "Periodic macro reconsideration";
-    this.request({ priority: "P3", reason, stateVersion: this.#state.version, events: [] });
+    this.request({ priority: "P3", reason: "Periodic macro reconsideration", stateVersion: this.#state.version, events: [] });
   }
 
   requestManual(reason = "Player requested advice"): void {
@@ -159,8 +262,47 @@ export class CoachScheduler {
     await this.#engine.dispose();
   }
 
+  #requestDraftEvaluation(events: readonly DetectedGameEvent[]): void {
+    const state = this.#state;
+    const signature = state ? draftSignature(state) : undefined;
+    if (!state?.draft || !signature || signature === this.#lastEvaluatedDraftSignature) return;
+    const now = this.#now();
+    if (this.#lastDraftAttempt?.signature === signature && now - this.#lastDraftAttempt.attemptedAtMs < 15_000) return;
+    const referenceSignature = this.#lastEvaluatedDraftSignature ?? this.#lastDraftAttempt?.signature;
+    const semanticChange = referenceSignature !== undefined && referenceSignature !== signature;
+    const accepted = this.request({
+      priority: semanticChange ? "P1" : "P3",
+      reason: semanticChange ? "Draft state changed" : this.#lastDraftAttempt ? "Draft recommendation retry" : "Draft recommendation",
+      stateVersion: state.version,
+      events,
+    });
+    if (accepted) this.#lastDraftAttempt = { signature, attemptedAtMs: now };
+  }
+
+  #abortActiveMacro(stateVersion: number): void {
+    if (!this.#active || this.#active.aborted || priorityRank[this.#active.priority] < priorityRank.P2) return;
+    const active = this.#active;
+    active.aborted = true;
+    if (this.#pending?.priority === "P3") this.#pending = undefined;
+    void this.#engine.abort().catch((error) => {
+      this.#reject(active.requestId, stateVersion, "failed", `Abort failed: ${String(error)}`);
+    });
+  }
+
   #queue(trigger: CoachTrigger): void {
     if (!this.#pending || priorityRank[trigger.priority] <= priorityRank[this.#pending.priority]) this.#pending = trigger;
+  }
+
+  #recordUsage(usage: CoachInferenceUsage): void {
+    this.#usage.requestCount++;
+    this.#usage.inputTokens += usage.inputTokens;
+    this.#usage.outputTokens += usage.outputTokens;
+    this.#usage.reasoningTokens += usage.reasoningTokens;
+    this.#usage.cacheReadTokens += usage.cacheReadTokens;
+    this.#usage.cacheWriteTokens += usage.cacheWriteTokens;
+    this.#usage.totalTokens += usage.totalTokens;
+    this.#usage.costUsd += usage.costUsd;
+    this.#usage.premiumRequests += usage.premiumRequests;
   }
 
   #start(trigger: CoachTrigger): void {
@@ -177,7 +319,7 @@ export class CoachScheduler {
     const requestId = `${this.#options.matchId}:${++this.#requestSequence}`;
     const active: ActiveRequest = { requestId, stateVersion: state.version, priority: trigger.priority, aborted: false };
     this.#active = active;
-    const startedAtMs = performance.now();
+    const startedAtMs = this.#now();
     let firstTokenAtMs: number | undefined;
     const request: CoachInferenceRequest = {
       requestId,
@@ -188,10 +330,12 @@ export class CoachScheduler {
     };
 
     try {
-      const raw = await this.#engine.prompt(request, (delta) => {
-        if (firstTokenAtMs === undefined) firstTokenAtMs = performance.now();
+      const inference = await this.#engine.prompt(request, (delta) => {
+        if (firstTokenAtMs === undefined) firstTokenAtMs = this.#now();
         this.#options.onTextDelta?.(requestId, delta);
       });
+      this.#recordUsage(inference.usage);
+      const raw = inference.text;
       if (active.aborted) {
         this.#reject(requestId, state.version, "aborted", "Superseded by a higher-priority request");
         return;
@@ -203,15 +347,38 @@ export class CoachScheduler {
 
       let decision: CoachDecision;
       try {
-        decision = parseDecision(raw, trigger.priority === "P0" || trigger.priority === "P1");
+        decision = parseDecision(raw, state, inference.combatReadiness);
       } catch (error) {
         this.#reject(requestId, state.version, "invalid", error instanceof Error ? error.message : String(error));
         return;
       }
+      const latestState = this.#state;
+      if (!state.draft && latestState && ownsItem(latestState, decision.itemPlan?.nextItem)) {
+        const item = decision.itemPlan!.nextItem;
+        this.#options.onPlanInvalidated?.(`${item} was acquired while coaching; reassessing current inventory.`);
+        this.#pending = {
+          priority: "P1",
+          reason: `${item} acquired during inference`,
+          stateVersion: latestState.version,
+          events: [],
+        };
+        this.#reject(requestId, state.version, "stale", `${item} is already owned in state ${latestState.version}`);
+        return;
+      }
+      const completedAtMs = this.#now();
+      if (state.draft) this.#lastEvaluatedDraftSignature = draftSignature(state);
+      else if (trigger.priority === "P3") {
+        this.#lastP3Evaluation = { completedAtMs, horizonSeconds: decision.horizonSeconds };
+      }
       if (decision.decision === "NO_CHANGE") return;
-
-      const completedAtMs = performance.now();
-      this.#currentPlan = { action: decision.action, createdAtMs: completedAtMs, horizonSeconds: decision.horizonSeconds };
+      this.#currentPlan = {
+        action: decision.action,
+        createdAtMs: completedAtMs,
+        horizonSeconds: decision.horizonSeconds,
+        threat: decision.threat,
+        opportunity: decision.opportunity,
+        itemPlan: decision.itemPlan,
+      };
       this.#options.onDecision({
         requestId,
         matchId: this.#options.matchId,
@@ -223,6 +390,7 @@ export class CoachScheduler {
         startedAtMs,
         completedAtMs,
         firstTokenLatencyMs: firstTokenAtMs === undefined ? undefined : firstTokenAtMs - startedAtMs,
+        combatReadiness: inference.combatReadiness,
       });
     } catch (error) {
       this.#reject(requestId, state.version, active.aborted ? "aborted" : "failed", error instanceof Error ? error.message : String(error));

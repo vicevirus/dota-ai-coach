@@ -6,6 +6,7 @@ import {
   type AgentSession,
 } from "@oh-my-pi/pi-coding-agent";
 import { parseConfiguredThinkingLevel, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking";
+import type { CoachInferenceUsage } from "./types.ts";
 
 function resolveConfiguredModel(modelRegistry: ModelRegistry, selector: string | undefined) {
   if (!selector) return undefined;
@@ -26,11 +27,32 @@ export interface RestrictedOmpSessionOptions {
   model?: string;
   thinkingLevel?: ConfiguredThinkingLevel;
   systemPrompt: string;
+  outputSchema?: unknown;
+  outputSchemaMode?: "permissive" | "strict";
+  taskDepth?: number;
+  parentTaskPrefix?: string;
+  parentAgentId?: string;
+  agentId?: string;
+  agentDisplayName?: string;
 }
 
 export interface RestrictedOmpSession {
   session: AgentSession;
   modelLabel: string;
+}
+
+export function sessionInferenceUsage(session: Pick<AgentSession, "getSessionStats">): CoachInferenceUsage {
+  const stats = session.getSessionStats();
+  return {
+    inputTokens: stats.tokens.input,
+    outputTokens: stats.tokens.output,
+    reasoningTokens: stats.tokens.reasoning,
+    cacheReadTokens: stats.tokens.cacheRead,
+    cacheWriteTokens: stats.tokens.cacheWrite,
+    totalTokens: stats.tokens.total,
+    costUsd: stats.cost,
+    premiumRequests: stats.premiumRequests,
+  };
 }
 
 export async function createRestrictedOmpSession(options: RestrictedOmpSessionOptions): Promise<RestrictedOmpSession> {
@@ -41,6 +63,10 @@ export async function createRestrictedOmpSession(options: RestrictedOmpSessionOp
     throw new Error("OMP has no authenticated model. Run `bunx omp`, use /login, then restart the coach.");
   }
 
+  const structured = options.outputSchema !== undefined;
+  const systemPrompt = structured
+    ? `${options.systemPrompt}\nSubmit the final result by calling the yield tool exactly once with {"result":{"data":<object>}}. Do not print the object as assistant text.`
+    : options.systemPrompt;
   const { session } = await createAgentSession({
     cwd: process.cwd(),
     sessionManager: SessionManager.inMemory(),
@@ -48,7 +74,14 @@ export async function createRestrictedOmpSession(options: RestrictedOmpSessionOp
     modelRegistry,
     model,
     thinkingLevel: options.thinkingLevel ?? parseConfiguredThinkingLevel("low"),
-    systemPrompt: options.systemPrompt,
+    systemPrompt,
+    outputSchema: options.outputSchema,
+    outputSchemaMode: options.outputSchemaMode,
+    taskDepth: options.taskDepth,
+    parentTaskPrefix: options.parentTaskPrefix,
+    parentAgentId: options.parentAgentId,
+    agentId: options.agentId,
+    agentDisplayName: options.agentDisplayName,
     skills: [],
     rules: [],
     contextFiles: [],
@@ -56,15 +89,15 @@ export async function createRestrictedOmpSession(options: RestrictedOmpSessionOp
     slashCommands: [],
     extensions: [],
     customTools: [],
+    allowRestrictedCustomTools: false,
     disableExtensionDiscovery: true,
-    toolNames: [],
     restrictToolNames: true,
     enableMCP: false,
     enableLsp: false,
     enableIrc: false,
     skipPythonPreflight: true,
-    requireYieldTool: false,
-    spawns: "",
+    requireYieldTool: structured,
+    toolNames: structured ? ["yield"] : [],
   });
   if (!session.model) {
     await session.dispose();

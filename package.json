@@ -18,7 +18,7 @@
     "overlay:build": "vite build --config overlay/vite.config.ts",
     "overlay:preview": "vite --config overlay/vite.config.ts --host 127.0.0.1",
     "setup:preview": "vite --config setup/vite.config.ts --host 127.0.0.1",
-    "test": "node --test test/state.test.ts test/events.test.ts test/replay.test.ts test/scheduler.test.ts test/live-runtime.test.ts test/ai-settings.test.ts && bun test test/knowledge.test.ts"
+    "test": "node --test test/state.test.ts test/events.test.ts test/replay.test.ts test/scheduler.test.ts test/live-runtime.test.ts test/ai-settings.test.ts && bun test test/knowledge.test.ts test/live-server.test.ts"
   },
   "engines": {
     "bun": ">=1.3.14",

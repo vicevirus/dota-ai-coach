@@ -1,7 +1,8 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { parseConfiguredThinkingLevel, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking";
 import { z } from "zod";
-import { createRestrictedOmpSession } from "../coach/omp-session.ts";
+import { createRestrictedOmpSession, sessionInferenceUsage } from "../coach/omp-session.ts";
+import type { CoachInferenceUsage } from "../coach/types.ts";
 
 const heroNamesSchema = z.array(z.string().min(1).max(40)).max(20);
 const draftVisionResultSchema = z.object({
@@ -13,6 +14,17 @@ const draftVisionResultSchema = z.object({
 });
 
 export type DraftVisionResult = z.infer<typeof draftVisionResultSchema>;
+
+export interface DraftVisionInferenceResult {
+  result: DraftVisionResult;
+  usage: CoachInferenceUsage;
+}
+
+export interface DraftVisionInferenceEngine {
+  readonly modelLabel: string;
+  extract(imageBase64: string, mimeType: "image/jpeg" | "image/png", localTeam: 2 | 3 | undefined): Promise<DraftVisionInferenceResult>;
+  dispose(): Promise<void>;
+}
 
 export interface DraftVisionOptions {
   model?: string;
@@ -46,9 +58,10 @@ function parseResult(raw: string): DraftVisionResult {
   };
 }
 
-export class DraftVisionEngine {
+export class DraftVisionEngine implements DraftVisionInferenceEngine {
   readonly #session;
   #running = false;
+  #requiresReset = false;
 
   readonly modelLabel: string;
 
@@ -66,26 +79,47 @@ export class DraftVisionEngine {
     return new DraftVisionEngine(session, modelLabel);
   }
 
-  async extract(imageBase64: string, mimeType: "image/jpeg" | "image/png", localTeam: 2 | 3 | undefined): Promise<DraftVisionResult> {
+  async extract(imageBase64: string, mimeType: "image/jpeg" | "image/png", localTeam: 2 | 3 | undefined): Promise<DraftVisionInferenceResult> {
     if (this.#running) throw new Error("Draft vision extraction is already running");
     if (imageBase64.length === 0) throw new Error("Draft screenshot is empty");
+    if (this.#requiresReset) {
+      const recovered = await this.#resetContext();
+      if (recovered) this.#requiresReset = false;
+      throw new Error(recovered ? "Draft vision context reset recovered; retry capture" : "Draft vision context requires reset");
+    }
     this.#running = true;
     let buffer = "";
     const unsubscribe = this.#session.subscribe((event) => {
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") buffer += event.assistantMessageEvent.delta;
     });
     const image: ImageContent = { type: "image", data: imageBase64, mimeType };
+    let inference: DraftVisionInferenceResult | undefined;
+    let failure: unknown;
+    let failed = false;
     try {
       const team = localTeam === 2 ? "Radiant" : localTeam === 3 ? "Dire" : "unknown";
       await this.#session.prompt(`The local player is on ${team}. Extract the currently visible locked picks and bans.`, {
         images: [image],
         expandPromptTemplates: false,
       });
-      return parseResult(buffer);
-    } finally {
-      unsubscribe();
-      this.#running = false;
-      await this.#session.resetSessionContext();
+      inference = { result: parseResult(buffer), usage: sessionInferenceUsage(this.#session) };
+    } catch (error) {
+      failed = true;
+      failure = error;
+    }
+    unsubscribe();
+    this.#running = false;
+    const reset = await this.#resetContext();
+    if (!reset) this.#requiresReset = true;
+    if (failed) throw failure;
+    return inference!;
+  }
+
+  async #resetContext(): Promise<boolean> {
+    try {
+      return await this.#session.resetSessionContext() !== undefined;
+    } catch {
+      return false;
     }
   }
 

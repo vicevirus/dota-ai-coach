@@ -160,6 +160,7 @@ function selectedItemData(raw: RecordValue): RecordValue {
 
 const heroRoot = object(parseArchiveVdf("scripts/npc/npc_heroes.txt").DOTAHeroes) ?? {};
 const heroBase = object(heroRoot.npc_dota_hero_base) ?? {};
+const popularItemsRoot = object(parseArchiveVdf("scripts/npc/npc_popular_items.txt").DOTAHeroes) ?? {};
 const abilityDefinitions = new Map<string, RecordValue>();
 const heroAbilityPaths = archive.files().filter((path) => /^scripts\/npc\/heroes\/npc_dota_hero_[^/]+\.txt$/.test(path)).sort();
 for (const path of heroAbilityPaths) {
@@ -263,9 +264,17 @@ db.exec(`
     mechanics_json TEXT NOT NULL,
     patch TEXT NOT NULL REFERENCES patches(patch)
   );
+  CREATE TABLE hero_popular_items (
+    hero_id INTEGER NOT NULL REFERENCES heroes(id),
+    item_id INTEGER NOT NULL REFERENCES items(id),
+    rank INTEGER NOT NULL CHECK(rank > 0),
+    patch TEXT NOT NULL REFERENCES patches(patch),
+    PRIMARY KEY (hero_id, item_id)
+  );
   CREATE INDEX hero_abilities_name ON hero_abilities(ability_name);
   CREATE INDEX heroes_display_name ON heroes(display_name COLLATE NOCASE);
   CREATE INDEX items_display_name ON items(display_name COLLATE NOCASE);
+  CREATE INDEX hero_popular_items_rank ON hero_popular_items(hero_id, rank);
 `);
 
 const generatedAt = new Date().toISOString();
@@ -275,6 +284,7 @@ const abilityInsert = db.prepare(`INSERT INTO abilities VALUES (?, ?, ?, ?, ?, ?
 const heroAbilityInsert = db.prepare(`INSERT INTO hero_abilities VALUES (?, ?, ?)`);
 const heroMechanicsInsert = db.prepare(`INSERT INTO hero_mechanics VALUES (?, ?, ?, ?)`);
 const itemInsert = db.prepare(`INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+const popularItemInsert = db.prepare(`INSERT INTO hero_popular_items VALUES (?, ?, ?, ?)`);
 
 const heroRows: Array<{ id: number; name: string; displayName: string; raw: RecordValue; abilityNames: Array<{ name: string; slot: number }> }> = [];
 for (const [name, value] of Object.entries(heroRoot).sort(([left], [right]) => left.localeCompare(right))) {
@@ -314,6 +324,8 @@ const abilityRows = [...abilityDefinitions.entries()]
   })
   .sort((left, right) => left.name.localeCompare(right.name));
 const availableAbilities = new Set(abilityRows.map((ability) => ability.name));
+const itemIds = new Map<string, number>();
+const heroesByName = new Map(heroRows.map((hero) => [hero.name, hero]));
 
 const transaction = db.transaction(() => {
   patchInsert.run(
@@ -408,6 +420,19 @@ const transaction = db.transaction(() => {
       JSON.stringify(mechanics),
       patchConfig.patch,
     );
+    itemIds.set(name, id);
+  }
+
+  for (const [heroName, heroValue] of Object.entries(popularItemsRoot)) {
+    const hero = heroesByName.get(heroName);
+    const popularItems = object(object(heroValue)?.popular_items);
+    if (!hero || !popularItems) continue;
+    let rank = 0;
+    for (const itemName of Object.keys(popularItems)) {
+      rank++;
+      const itemId = itemIds.get(itemName);
+      if (itemId !== undefined) popularItemInsert.run(hero.id, itemId, rank, patchConfig.patch);
+    }
   }
 });
 
@@ -424,6 +449,7 @@ try {
     abilities: (db.query("SELECT COUNT(*) AS count FROM abilities").get() as { count: number }).count,
     heroAbilityLinks: (db.query("SELECT COUNT(*) AS count FROM hero_abilities").get() as { count: number }).count,
     items: (db.query("SELECT COUNT(*) AS count FROM items").get() as { count: number }).count,
+    popularItemCandidates: (db.query("SELECT COUNT(*) AS count FROM hero_popular_items").get() as { count: number }).count,
     sourceSha256: digest,
     output: outputPath,
   };

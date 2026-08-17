@@ -1,4 +1,5 @@
 import type { SemanticAbilityState, SemanticDraftEntry, SemanticGameState, SemanticItemState, VisibleMinimapHero } from "../state/normalize.ts";
+import type { MapLane } from "../state/spatial.ts";
 import { compareEventPriority, type DetectedGameEvent, type EventFact, type EventPriority, type GameEventKind } from "./types.ts";
 
 export interface EventDetectorOptions {
@@ -8,6 +9,8 @@ export interface EventDetectorOptions {
   lowHealthThresholdPct: number;
   nearbyEnemyDistance: number;
   visibilityCooldownMs: number;
+  disappearanceGraceMs: number;
+  laneChangeGraceMs: number;
 }
 
 const defaultOptions: EventDetectorOptions = {
@@ -16,7 +19,9 @@ const defaultOptions: EventDetectorOptions = {
   hpSpikeCooldownMs: 1_000,
   lowHealthThresholdPct: 25,
   nearbyEnemyDistance: 1_200,
-  visibilityCooldownMs: 2_000,
+  visibilityCooldownMs: 5_000,
+  disappearanceGraceMs: 4_000,
+  laneChangeGraceMs: 4_000,
 };
 
 const importantItems: Readonly<Record<string, string>> = {
@@ -32,6 +37,19 @@ interface HealthSample {
   observedAtMs: number;
   hpPct: number;
 }
+interface PendingDisappearance {
+  hero: VisibleMinimapHero;
+  startedAtMs: number;
+  distance: number;
+  sameLane: boolean;
+}
+
+interface EnemyLaneRecord {
+  stableLane: MapLane;
+  candidateLane?: MapLane;
+  candidateSinceMs?: number;
+}
+
 
 interface EventInput {
   kind: GameEventKind;
@@ -92,6 +110,8 @@ export class EventDetector {
   readonly #options: EventDetectorOptions;
   readonly #lastEmittedAt = new Map<string, number>();
   readonly #seenSourceEvents = new Map<string, number>();
+  readonly #pendingDisappearances = new Map<string, PendingDisappearance>();
+  readonly #enemyLanes = new Map<string, EnemyLaneRecord>();
   #healthSamples: HealthSample[] = [];
   #previous: TimedState | undefined;
 
@@ -108,6 +128,7 @@ export class EventDetector {
     if (!state.draft) this.#rememberHealth(state, observedAtMs);
     if (!previous) {
       this.#rememberSourceEvents(state);
+      if (!state.draft) this.#rememberEnemyLanes(state);
       this.#previous = { state, observedAtMs };
       return [];
     }
@@ -134,9 +155,11 @@ export class EventDetector {
     this.#detectDraftTransitions(previous.state, state, emit);
     if (!previous.state.draft && !state.draft) {
       this.#detectLifeTransitions(previous.state, state, emit);
+      this.#detectEnemyDeaths(previous.state, state, emit);
       this.#detectStatusTransitions(previous.state, state, emit);
       this.#detectHealthTransitions(previous.state, state, emit);
-      this.#detectVisibilityTransitions(previous.state, state, emit);
+      this.#detectVisibilityTransitions(previous.state, state, observedAtMs, emit);
+      this.#detectEnemyLaneChanges(state, observedAtMs, emit);
       this.#detectItemTransitions(previous.state, state, emit);
       this.#detectAbilityTransitions(previous.state, state, emit);
     }
@@ -152,6 +175,8 @@ export class EventDetector {
     this.#healthSamples = [];
     this.#lastEmittedAt.clear();
     this.#seenSourceEvents.clear();
+    this.#pendingDisappearances.clear();
+    this.#enemyLanes.clear();
   }
 
   #rememberHealth(state: SemanticGameState, observedAtMs: number): void {
@@ -165,15 +190,43 @@ export class EventDetector {
       this.#seenSourceEvents.set(sourceEventKey(event), state.version);
     }
   }
+  #rememberEnemyLanes(state: SemanticGameState): void {
+    for (const [key, hero] of enemyHeroes(state)) {
+      if (hero.lane) this.#enemyLanes.set(key, { stableLane: hero.lane });
+    }
+  }
+
 
   #detectLifeTransitions(previous: SemanticGameState, current: SemanticGameState, emit: (input: EventInput) => void): void {
     if (previous.me.alive && !current.me.alive) {
-      emit({ kind: "PLAYER_DIED", priority: "P0", summary: "Player died", facts: { respawnSeconds: current.me.respawnSeconds } });
+      emit({ kind: "PLAYER_DIED", priority: "P1", summary: "Player died", facts: { respawnSeconds: current.me.respawnSeconds } });
     } else if (!previous.me.alive && current.me.alive) {
       emit({ kind: "PLAYER_RESPAWNED", priority: "P1", summary: "Player respawned" });
     }
   }
 
+
+  #detectEnemyDeaths(
+    previous: SemanticGameState,
+    current: SemanticGameState,
+    emit: (input: EventInput) => void,
+  ): void {
+    const previousIds = new Set(previous.recentEnemyDeaths.map((death) => death.id));
+    for (const death of current.recentEnemyDeaths) {
+      if (previousIds.has(death.id) || !death.confirmedDead) continue;
+      emit({
+        kind: "ENEMY_DIED",
+        priority: "P1",
+        summary: death.hero ? `${death.hero} died` : "Enemy hero died",
+        facts: {
+          hero: death.hero ?? null,
+          playerId: death.playerId,
+          association: death.association,
+          confirmedDeadSeconds: Math.max(0, Math.round(10 - death.secondsAgo)),
+        },
+      });
+    }
+  }
   #detectStatusTransitions(previous: SemanticGameState, current: SemanticGameState, emit: (input: EventInput) => void): void {
     if (!previous.me.alive || !current.me.alive) return;
     const previousStatuses = new Set(previous.me.statuses);
@@ -216,34 +269,118 @@ export class EventDetector {
     }
   }
 
-  #detectVisibilityTransitions(previous: SemanticGameState, current: SemanticGameState, emit: (input: EventInput) => void): void {
+  #detectVisibilityTransitions(
+    previous: SemanticGameState,
+    current: SemanticGameState,
+    observedAtMs: number,
+    emit: (input: EventInput) => void,
+  ): void {
     const priorEnemies = enemyHeroes(previous);
     const currentEnemies = enemyHeroes(current);
 
     for (const [key, hero] of currentEnemies) {
       if (priorEnemies.has(key)) continue;
+      if (this.#pendingDisappearances.delete(key)) continue;
       const distance = distanceToPlayer(current, hero);
       const nearby = Number.isFinite(distance) && distance <= this.#options.nearbyEnemyDistance;
       emit({
         kind: "ENEMY_BECAME_VISIBLE",
         priority: nearby ? "P0" : "P1",
         summary: `${hero.name} became visible${nearby ? " nearby" : ""}`,
-        facts: { hero: hero.name, team: hero.team ?? null, distance: Number.isFinite(distance) ? Math.round(distance) : null },
+        facts: {
+          hero: hero.name,
+          team: hero.team ?? null,
+          distance: Number.isFinite(distance) ? Math.round(distance) : null,
+          lane: hero.lane ?? null,
+          sameLane: hero.lane !== undefined && hero.lane === current.me.lane,
+        },
         cooldownKey: `enemy-visible:${key}`,
         cooldownMs: this.#options.visibilityCooldownMs,
       });
     }
 
     for (const [key, hero] of priorEnemies) {
-      if (currentEnemies.has(key)) continue;
+      if (currentEnemies.has(key) || this.#pendingDisappearances.has(key)) continue;
+      this.#pendingDisappearances.set(key, {
+        hero,
+        startedAtMs: observedAtMs,
+        distance: distanceToPlayer(previous, hero),
+        sameLane: hero.lane !== undefined && hero.lane === previous.me.lane,
+      });
+    }
+
+    for (const [key, pending] of this.#pendingDisappearances) {
+      if (currentEnemies.has(key)) {
+        this.#pendingDisappearances.delete(key);
+        continue;
+      }
+      const missingMs = observedAtMs - pending.startedAtMs;
+      if (missingMs < this.#options.disappearanceGraceMs) continue;
+      const distance = pending.distance;
       emit({
         kind: "ENEMY_DISAPPEARED",
         priority: "P1",
-        summary: `${hero.name} disappeared from vision`,
-        facts: { hero: hero.name, team: hero.team ?? null },
+        summary: `${pending.hero.name} stayed missing from ${pending.hero.lane ?? "last known area"}`,
+        facts: {
+          hero: pending.hero.name,
+          team: pending.hero.team ?? null,
+          distance: Number.isFinite(distance) ? Math.round(distance) : null,
+          lane: pending.hero.lane ?? null,
+          sameLane: pending.sameLane,
+          missingSeconds: Math.round(missingMs / 100) / 10,
+        },
         cooldownKey: `enemy-missing:${key}`,
         cooldownMs: this.#options.visibilityCooldownMs,
       });
+      this.#pendingDisappearances.delete(key);
+    }
+  }
+
+  #detectEnemyLaneChanges(
+    current: SemanticGameState,
+    observedAtMs: number,
+    emit: (input: EventInput) => void,
+  ): void {
+    for (const [key, hero] of enemyHeroes(current)) {
+      if (!hero.lane) continue;
+      const record = this.#enemyLanes.get(key);
+      if (!record) {
+        this.#enemyLanes.set(key, { stableLane: hero.lane });
+        continue;
+      }
+      if (record.stableLane === hero.lane) {
+        record.candidateLane = undefined;
+        record.candidateSinceMs = undefined;
+        continue;
+      }
+      if (record.candidateLane !== hero.lane) {
+        record.candidateLane = hero.lane;
+        record.candidateSinceMs = observedAtMs;
+        continue;
+      }
+      if (record.candidateSinceMs === undefined || observedAtMs - record.candidateSinceMs < this.#options.laneChangeGraceMs) continue;
+
+      const fromLane = record.stableLane;
+      const toLane = hero.lane;
+      const distance = distanceToPlayer(current, hero);
+      emit({
+        kind: "ENEMY_LANE_CHANGED",
+        priority: "P1",
+        summary: `${hero.name} moved from ${fromLane} to ${toLane} lane`,
+        facts: {
+          hero: hero.name,
+          fromLane,
+          toLane,
+          distance: Number.isFinite(distance) ? Math.round(distance) : null,
+          enteredPlayerLane: current.me.lane === toLane,
+          leftPlayerLane: current.me.lane === fromLane,
+        },
+        cooldownKey: `enemy-lane:${key}:${toLane}`,
+        cooldownMs: this.#options.laneChangeGraceMs,
+      });
+      record.stableLane = toLane;
+      record.candidateLane = undefined;
+      record.candidateSinceMs = undefined;
     }
   }
 

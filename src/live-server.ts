@@ -2,8 +2,8 @@ import type { ServerResponse } from "node:http";
 import Fastify, { type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { OmpCoachEngine, type OmpCoachOptions } from "./coach/omp-coach.ts";
-import type { PublishedCoachDecision, RejectedCoachResponse } from "./coach/types.ts";
-import { DraftVisionEngine, type DraftVisionResult } from "./draft/vision.ts";
+import type { CoachInferenceEngine, PublishedCoachDecision, RejectedCoachResponse } from "./coach/types.ts";
+import { DraftVisionEngine, type DraftVisionInferenceEngine, type DraftVisionResult } from "./draft/vision.ts";
 import { DotaKnowledgeStore } from "./knowledge/store.ts";
 import { LiveMatchRuntime } from "./live/match-runtime.ts";
 import type { SemanticDraftEntry, SemanticDraftState } from "./state/normalize.ts";
@@ -49,6 +49,8 @@ export interface LiveServerOptions {
   model?: string;
   thinkingLevel?: OmpCoachOptions["thinkingLevel"];
   knowledge?: DotaKnowledgeStore;
+  coachEngineFactory?: () => Promise<CoachInferenceEngine>;
+  draftVisionEngineFactory?: () => Promise<DraftVisionInferenceEngine>;
 }
 
 export interface LiveServer {
@@ -87,15 +89,15 @@ export function createLiveServer(options: LiveServerOptions = {}): LiveServer {
   const ownsKnowledge = options.knowledge === undefined;
   const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
   const clients = new Set<ServerResponse>();
-  let draftVisionEngine: DraftVisionEngine | undefined;
-  let draftVisionEnginePromise: Promise<DraftVisionEngine> | undefined;
+  let draftVisionEngine: DraftVisionInferenceEngine | undefined;
+  let draftVisionEnginePromise: Promise<DraftVisionInferenceEngine> | undefined;
   let draftVisionBusy = false;
   let draftVisionMatchId: string | undefined;
   let cachedDraftVision: DraftVisionResult | undefined;
 
-  const getDraftVisionEngine = async (): Promise<DraftVisionEngine> => {
+  const getDraftVisionEngine = async (): Promise<DraftVisionInferenceEngine> => {
     if (draftVisionEngine) return draftVisionEngine;
-    draftVisionEnginePromise ??= DraftVisionEngine.create({ model: options.model });
+    draftVisionEnginePromise ??= options.draftVisionEngineFactory?.() ?? DraftVisionEngine.create({ model: options.model });
     try {
       draftVisionEngine = await draftVisionEnginePromise;
       return draftVisionEngine;
@@ -123,10 +125,14 @@ export function createLiveServer(options: LiveServerOptions = {}): LiveServer {
   };
 
   const runtime = new LiveMatchRuntime({
-    engineFactory: () => OmpCoachEngine.create({ model: options.model, thinkingLevel: options.thinkingLevel, knowledge }),
+    engineFactory: options.coachEngineFactory ?? (() => OmpCoachEngine.create({ model: options.model, thinkingLevel: options.thinkingLevel, knowledge })),
     macroIntervalMs: options.macroIntervalMs,
     onDecision,
     onRejected,
+    onPlanInvalidated: (reason) => {
+      console.log("COACH_PLAN_INVALIDATED", JSON.stringify({ reason }));
+      broadcast(clients, "plan_invalidated", { reason });
+    },
     onTextDelta: (requestId, delta) => broadcast(clients, "text_delta", { requestId, delta }),
   });
   const inactivityTimer = setInterval(() => {
@@ -153,8 +159,9 @@ export function createLiveServer(options: LiveServerOptions = {}): LiveServer {
 
 
   app.post("/draft/vision", async (request, reply) => {
-    if (draftVisionBusy) return reply.code(429).send({ ok: false, error: "Draft vision is busy" });
     const status = runtime.status;
+    if (status.draftSource === "gsi") return { ok: true, accepted: false, reason: "gsi_draft_available" };
+    if (draftVisionBusy) return reply.code(429).send({ ok: false, error: "Draft vision is busy" });
     if (!status.gsiConnected || status.gameState !== "DOTA_GAMERULES_STATE_HERO_SELECTION") {
       return reply.code(409).send({ ok: false, error: "Hero selection is not active" });
     }
@@ -170,8 +177,10 @@ export function createLiveServer(options: LiveServerOptions = {}): LiveServer {
       }
       const engine = await getDraftVisionEngine();
       const localTeam = status.localTeam === 2 || status.localTeam === 3 ? status.localTeam : undefined;
-      const extracted = await engine.extract(parsed.data.imageBase64, parsed.data.mimeType, localTeam);
+      const inference = await engine.extract(parsed.data.imageBase64, parsed.data.mimeType, localTeam);
+      const extracted = inference.result;
       if (!extracted.isDraftScreen || extracted.confidence < 0.8) {
+        console.log("DRAFT_VISION", JSON.stringify({ model: engine.modelLabel, changed: false, usage: inference.usage, ...extracted }));
         return { ok: true, accepted: false, confidence: extracted.confidence };
       }
       const merged = mergeDraftVision(cachedDraftVision, extracted);
@@ -184,7 +193,7 @@ export function createLiveServer(options: LiveServerOptions = {}): LiveServer {
         runtime.ingestDraftVision(semanticDraftFromVision(merged));
         broadcast(clients, "status", runtime.status);
       }
-      console.log("DRAFT_VISION", JSON.stringify({ model: engine.modelLabel, changed, ...merged }));
+      console.log("DRAFT_VISION", JSON.stringify({ model: engine.modelLabel, changed, usage: inference.usage, ...merged }));
       return { ok: true, accepted: hasFacts, changed, draft: merged };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);

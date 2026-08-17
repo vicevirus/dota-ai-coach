@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; style-src 'self'; script-src 'self'; connect-src http://127.0.0.1:3456"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src http://127.0.0.1:3456"
     />
     <title>Dota AI Coach Overlay</title>
   </head>
@@ -35,6 +35,11 @@
           </div>
           <p id="advice" class="advice">Waiting for Dota…</p>
           <p id="action" class="action">Start the coach, then enter a match.</p>
+          <div id="details" class="details">
+            <p id="detail-threat" hidden><b>WATCH</b><span></span></p>
+            <p id="detail-opportunity" hidden><b>WINDOW</b><span></span></p>
+            <p id="detail-item" hidden><b>NEXT ITEM</b><span></span></p>
+          </div>
         </div>
 
         <footer class="footer">

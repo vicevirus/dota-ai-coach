@@ -41,6 +41,11 @@ interface ItemRow {
   mechanic_tags_json: string;
 }
 
+interface PopularItemRow extends ItemRow {
+  hero_internal_name: string;
+  rank: number;
+}
+
 interface PatchRow {
   patch: string;
   client_version: number;
@@ -52,7 +57,6 @@ export interface AbilityKnowledge {
   name: string;
   ultimate: boolean;
   innate: boolean;
-  behavior?: string;
   damageType?: string;
   piercesImmunity?: string;
   dispellable?: string;
@@ -82,17 +86,27 @@ export interface ItemKnowledge {
   description?: string;
 }
 
+export interface ItemCandidateKnowledge {
+  internalName: string;
+  name: string;
+  rank: number;
+  cost?: number;
+  tags: string[];
+  description?: string;
+}
+
 export interface MatchKnowledge {
   patch: string;
   clientVersion: number;
   buildId: number;
-  sourceSha256: string;
   heroes: HeroKnowledge[];
   items: ItemKnowledge[];
+  itemCandidates: ItemCandidateKnowledge[];
 }
 
 interface StoredHeroKnowledge extends Omit<HeroKnowledge, "relation"> {}
 interface StoredItemKnowledge extends ItemKnowledge { internalName: string }
+interface StoredItemCandidate extends ItemCandidateKnowledge {}
 
 function normalizedKey(value: string): string {
   return value
@@ -116,6 +130,7 @@ export class DotaKnowledgeStore {
   readonly #database: Database;
   readonly #heroes = new Map<string, StoredHeroKnowledge>();
   readonly #items = new Map<string, StoredItemKnowledge>();
+  readonly #popularItems = new Map<string, StoredItemCandidate[]>();
   readonly patch: PatchRow;
 
   private constructor(database: Database, patch: PatchRow) {
@@ -140,7 +155,6 @@ export class DotaKnowledgeStore {
           name: ability.name,
           ultimate: ability.ultimate,
           innate: ability.innate,
-          behavior: ability.behavior,
           damageType: ability.damageType,
           piercesImmunity: ability.piercesImmunity,
           dispellable: ability.dispellable,
@@ -170,6 +184,28 @@ export class DotaKnowledgeStore {
       this.#items.set(normalizedKey(row.internal_name), item);
       this.#items.set(normalizedKey(row.display_name), item);
     }
+
+    const popularRows = database.query<PopularItemRow, []>(`
+      SELECT h.internal_name AS hero_internal_name, hpi.rank, i.internal_name, i.display_name,
+             i.cost, i.description, i.cooldown, i.mana_cost, i.mechanic_tags_json
+      FROM hero_popular_items hpi
+      JOIN heroes h ON h.id = hpi.hero_id
+      JOIN items i ON i.id = hpi.item_id
+      ORDER BY h.internal_name, hpi.rank
+    `).all();
+    for (const row of popularRows) {
+      const key = normalizedKey(row.hero_internal_name);
+      const candidates = this.#popularItems.get(key) ?? [];
+      candidates.push({
+        internalName: row.internal_name,
+        name: row.display_name,
+        rank: row.rank,
+        cost: row.cost ?? undefined,
+        tags: stringListSchema.parse(JSON.parse(row.mechanic_tags_json)),
+        description: compactDescription(optionalText(row.description), 180),
+      });
+      this.#popularItems.set(key, candidates);
+    }
   }
 
   static open(path = process.env.DOTA_KNOWLEDGE_DB ?? resolve("data", "dota-knowledge.sqlite")): DotaKnowledgeStore {
@@ -194,7 +230,10 @@ export class DotaKnowledgeStore {
       const stored = this.#heroes.get(normalizedKey(name));
       if (!stored || seen.has(stored.internalName)) return;
       seen.add(stored.internalName);
-      heroes.push({ ...stored, relation });
+      const abilities = !state.draft && relation === "ally"
+        ? stored.abilities.map(({ name: abilityName, ultimate, innate, tags }) => ({ name: abilityName, ultimate, innate, tags }))
+        : stored.abilities;
+      heroes.push({ ...stored, abilities, relation });
     };
 
     addHero(state.me.internalName || state.me.hero, "self");
@@ -202,6 +241,7 @@ export class DotaKnowledgeStore {
       const relation = state.me.team !== undefined && hero.team !== undefined && hero.team !== state.me.team ? "enemy" : "ally";
       addHero(hero.name, relation);
     }
+    for (const enemy of state.knownEnemies) addHero(enemy.internalName || enemy.name, "enemy");
     if (state.draft) {
       for (const pick of state.draft.picks) addHero(pick.internalName ?? pick.hero, pick.team === state.me.team ? "ally" : "enemy");
       for (const ban of state.draft.bans) addHero(ban.internalName ?? ban.hero, "banned");
@@ -219,13 +259,18 @@ export class DotaKnowledgeStore {
       }] : [];
     });
 
+    const carriedItems = new Set(state.me.items.map((item) => normalizedKey(item.name)));
+    const itemCandidates = (this.#popularItems.get(normalizedKey(state.me.internalName || state.me.hero)) ?? [])
+      .filter((item) => !carriedItems.has(normalizedKey(item.internalName)))
+      .slice(0, 12);
+
     return {
       patch: this.patch.patch,
       clientVersion: this.patch.client_version,
       buildId: this.patch.build_id,
-      sourceSha256: this.patch.source_sha256,
       heroes,
       items,
+      itemCandidates,
     };
   }
 

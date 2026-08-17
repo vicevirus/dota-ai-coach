@@ -27,10 +27,20 @@ const state: SemanticGameState = {
     manaPct: 64,
     position: { x: 100, y: 100 },
     statuses: [],
+    permanentBuffs: [],
     abilities: [],
-    items: [{ name: "item_blink", slot: "slot0", cooldownSeconds: 0 }],
+    items: [{ name: "item_blink", ownerPath: "local", slot: "slot0", cooldownSeconds: 0 }],
   },
   visibleMinimapHeroes: [{ name: "npc_dota_hero_largo", team: 3, x: 320, y: 280 }],
+  knownEnemies: [],
+  recentEnemyDeaths: [],
+  laneSafety: {
+    alliedCreepsNearby: 0,
+    enemyCreepsNearby: 0,
+    enemyTeleportThreat: false,
+    towerDiveRisk: false,
+    unsupportedPush: false,
+  },
   minimapObjectCount: 1,
   sourceEvents: [],
 };
@@ -53,9 +63,10 @@ function parse(raw: string): ReturnType<typeof coachDecisionSchema.parse> {
   return coachDecisionSchema.parse(JSON.parse(raw.slice(first, last + 1)));
 }
 
-async function infer(engine: OmpCoachEngine): Promise<ReturnType<typeof coachDecisionSchema.parse>> {
+async function infer(engine: OmpCoachEngine) {
   try {
-    return parse(await engine.prompt(request, () => {}));
+    const result = await engine.prompt(request, () => {});
+    return { decision: parse(result.text), usage: result.usage };
   } finally {
     await engine.dispose();
   }
@@ -69,13 +80,30 @@ try {
   const model = groundedEngine.modelLabel;
   const grounded = await infer(groundedEngine);
   const currentMechanic = /frogstomp|ministun|catchy lick|pull|dispel|rhapsody|song/i;
+  const groundedText = [
+    grounded.decision.action,
+    grounded.decision.speak,
+    grounded.decision.threat?.danger,
+    grounded.decision.opportunity?.condition,
+    grounded.decision.itemPlan?.reason,
+  ].filter(Boolean).join(" ");
+  if (!currentMechanic.test(groundedText)) throw new Error("Grounded decision did not name a current Largo mechanic");
+  if (/\b(definitely|guaranteed|free)\s+kill\b|\bcan kill \w+ now\b/i.test(groundedText)) {
+    throw new Error("Grounded decision made an unsupported definite-kill claim");
+  }
+  for (const [label, usage] of [["baseline", baseline.usage], ["grounded", grounded.usage]] as const) {
+    if (Object.values(usage).some((value) => !Number.isFinite(value) || value < 0)) throw new Error(`${label} usage was invalid`);
+  }
+  const candidateNames = new Set(knowledge.contextFor(state).itemCandidates.flatMap((item) => [item.name.toLowerCase(), item.internalName.toLowerCase()]));
+  const plannedItem = grounded.decision.itemPlan?.nextItem.toLowerCase();
+  if (!plannedItem || !candidateNames.has(plannedItem)) throw new Error("Grounded item plan was not a current-patch candidate");
   console.log("DOTA_KNOWLEDGE_COMPARISON", JSON.stringify({
     model,
     scenario: "Macro check with enemy Largo 284 units from Meepo",
     baseline,
     grounded,
-    baselineNamesCurrentMechanic: currentMechanic.test(`${baseline.action} ${baseline.speak}`),
-    groundedNamesCurrentMechanic: currentMechanic.test(`${grounded.action} ${grounded.speak}`),
+    baselineNamesCurrentMechanic: currentMechanic.test(`${baseline.decision.action} ${baseline.decision.speak}`),
+    groundedNamesCurrentMechanic: true,
   }));
 } finally {
   knowledge.close();

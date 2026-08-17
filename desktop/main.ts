@@ -26,8 +26,8 @@ import {
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 const projectDirectory = resolve(moduleDirectory, "..");
-const overlayWidth = 560;
-const overlayHeight = 224;
+const overlayWidth = 720;
+const overlayHeight = 330;
 const edgeMargin = 36;
 const interactive = process.env.OVERLAY_INTERACTIVE === "1";
 const developmentUrl = process.env.OVERLAY_DEV_URL;
@@ -112,8 +112,12 @@ async function captureVisibleDraft(): Promise<void> {
   try {
     const statusResponse = await fetch(coachStatusUrl, { signal: AbortSignal.timeout(750) });
     if (!statusResponse.ok) return;
-    const status = await statusResponse.json() as { gsiConnected?: boolean; gameState?: string };
+    const status = await statusResponse.json() as { gsiConnected?: boolean; gameState?: string; draftSource?: "gsi" | "vision" };
     if (!status.gsiConnected || status.gameState !== "DOTA_GAMERULES_STATE_HERO_SELECTION") {
+      lastDraftSignature = undefined;
+      return;
+    }
+    if (status.draftSource === "gsi") {
       lastDraftSignature = undefined;
       return;
     }

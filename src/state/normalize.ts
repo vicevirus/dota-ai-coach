@@ -11,6 +11,8 @@ import {
   type GsiMinimapObject,
 } from "../gsi/schemas.ts";
 import type { RawGameState } from "./raw-store.ts";
+import { locateMapLane, summarizeLaneSafety, type LaneSafetyState, type MapLane } from "./spatial.ts";
+
 
 export interface SemanticAbilityState {
   slot: string;
@@ -24,6 +26,11 @@ export interface SemanticAbilityState {
   maxCharges?: number;
   ultimate: boolean;
 }
+export interface SemanticPermanentBuff {
+  name: string;
+  stacks?: number;
+}
+
 
 export interface SemanticItemState {
   ownerPath: string;
@@ -32,6 +39,8 @@ export interface SemanticItemState {
   canCast?: boolean;
   cooldownSeconds?: number;
   charges?: number;
+  maxCooldownSeconds?: number;
+  passive?: boolean;
 }
 
 export interface VisibleMinimapHero {
@@ -39,6 +48,35 @@ export interface VisibleMinimapHero {
   team?: number;
   x?: number;
   y?: number;
+  internalName?: string;
+  lane?: MapLane;
+}
+
+export interface KnownEnemyHero {
+  name: string;
+  internalName: string;
+  team?: number;
+  visible: boolean;
+  lifeState: "alive" | "dead" | "unknown";
+  lifeStateConfidence?: "confirmed" | "inferred";
+  playerId?: number;
+  deathClockTime?: number;
+  deathSecondsAgo?: number;
+  confirmedDeadUntilClockTime?: number;
+  lastSeenClockTime?: number;
+  missingSeconds?: number;
+  lastPosition?: { x: number; y: number };
+  lastLane?: MapLane;
+}
+
+export interface RecentEnemyDeath {
+  id: string;
+  playerId: number;
+  hero?: string;
+  deathClockTime?: number;
+  secondsAgo: number;
+  confirmedDead: boolean;
+  association: "identified" | "unknown";
 }
 
 export interface SemanticDraftEntry {
@@ -78,6 +116,7 @@ export interface SemanticGameState {
     hero: string;
     internalName: string;
     team?: number;
+    teamSlot?: number;
     facet?: number;
     level: number;
     alive: boolean;
@@ -89,17 +128,32 @@ export interface SemanticGameState {
     maxMana: number;
     manaPct: number;
     position?: { x: number; y: number };
+    lane?: MapLane;
     statuses: string[];
+    xp?: number;
+    buybackCost?: number;
+    buybackCooldownSeconds?: number;
+    hasAghanimScepter?: boolean;
+    hasAghanimShard?: boolean;
+    permanentBuffs: SemanticPermanentBuff[];
     gold?: number;
     netWorth?: number;
     kills?: number;
     deaths?: number;
     assists?: number;
     lastHits?: number;
+    denies?: number;
+    killStreak?: number;
+    gpm?: number;
+    xpm?: number;
+    heroDamage?: number;
     abilities: SemanticAbilityState[];
     items: SemanticItemState[];
   };
   visibleMinimapHeroes: VisibleMinimapHero[];
+  knownEnemies: KnownEnemyHero[];
+  recentEnemyDeaths: RecentEnemyDeath[];
+  laneSafety: LaneSafetyState;
   minimapObjectCount: number;
   sourceEvents: GsiEvent[];
   draft?: SemanticDraftState;
@@ -173,6 +227,8 @@ function normalizeItems(input: Record<string, unknown> | undefined): SemanticIte
             name: item.name,
             canCast: item.can_cast,
             cooldownSeconds: item.cooldown,
+            maxCooldownSeconds: item.max_cooldown,
+            passive: item.passive,
             charges: item.charges ?? item.item_charges ?? item.ability_charges,
           });
         }
@@ -189,17 +245,31 @@ function normalizeItems(input: Record<string, unknown> | undefined): SemanticIte
   return result;
 }
 
+function normalizePermanentBuffs(input: Record<string, unknown> | undefined): SemanticPermanentBuff[] {
+  if (!input) return [];
+  return Object.entries(input).map(([name, value]) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return { name };
+    const stacks = (value as Record<string, unknown>).stack_count;
+    return { name, ...(typeof stacks === "number" && Number.isFinite(stacks) ? { stacks } : {}) };
+  });
+}
+
 function normalizeVisibleHeroes(input: Record<string, GsiMinimapObject> | undefined): VisibleMinimapHero[] {
   if (!input) return [];
   const heroes: VisibleMinimapHero[] = [];
   for (const value of Object.values(input)) {
     if (!value.name?.startsWith("npc_dota_hero_")) continue;
     if (value.name === "npc_dota_hero_target_dummy") continue;
+    const position = value.xpos !== undefined && value.ypos !== undefined
+      ? { x: value.xpos, y: value.ypos }
+      : undefined;
     heroes.push({
       name: displayName(value.name),
+      internalName: value.name,
       team: value.team,
-      x: value.xpos,
-      y: value.ypos,
+      x: position?.x,
+      y: position?.y,
+      lane: position ? locateMapLane(position).lane : undefined,
     });
   }
   return heroes;
@@ -263,6 +333,8 @@ export function normalizeGameState(
   const internalName = hero?.name;
   if ((!internalName || hero.alive === undefined) && (!inHeroSelection || !draft)) return undefined;
   const minimap = raw.minimap;
+  const heroPosition = hero?.xpos !== undefined && hero.ypos !== undefined ? { x: hero.xpos, y: hero.ypos } : undefined;
+  const localTeam = teamNumber(player?.team_name);
 
   return {
     version,
@@ -280,8 +352,10 @@ export function normalizeGameState(
     me: {
       hero: internalName ? displayName(internalName) : "unselected",
       internalName: internalName ?? "",
-      team: teamNumber(player?.team_name),
+      team: localTeam,
+      teamSlot: player?.team_slot,
       facet: hero?.facet,
+      xp: hero?.xp,
       level: hero?.level ?? 0,
       alive: hero?.alive ?? false,
       respawnSeconds: hero?.respawn_seconds ?? 0,
@@ -291,18 +365,32 @@ export function normalizeGameState(
       mana: hero?.mana ?? 0,
       maxMana: hero?.max_mana ?? 0,
       manaPct: percentage(hero?.mana, hero?.max_mana, hero?.mana_percent),
-      position: hero?.xpos !== undefined && hero.ypos !== undefined ? { x: hero.xpos, y: hero.ypos } : undefined,
+      position: heroPosition,
+      lane: heroPosition ? locateMapLane(heroPosition).lane : undefined,
       statuses: hero ? statusFields.filter((field) => hero[field] === true) : [],
+      buybackCost: hero?.buyback_cost,
+      buybackCooldownSeconds: hero?.buyback_cooldown,
+      hasAghanimScepter: hero?.aghanims_scepter,
+      hasAghanimShard: hero?.aghanims_shard,
+      permanentBuffs: normalizePermanentBuffs(hero?.permanent_buffs),
       gold: player?.gold,
       netWorth: player?.net_worth,
       kills: player?.kills,
       deaths: player?.deaths,
       assists: player?.assists,
       lastHits: player?.last_hits,
+      denies: player?.denies,
+      killStreak: player?.kill_streak,
+      gpm: player?.gpm,
+      xpm: player?.xpm,
+      heroDamage: player?.hero_damage,
       abilities: normalizeAbilities(raw.abilities),
       items: normalizeItems(raw.items),
     },
     visibleMinimapHeroes: normalizeVisibleHeroes(minimap),
+    knownEnemies: [],
+    recentEnemyDeaths: [],
+    laneSafety: summarizeLaneSafety(Object.values(minimap ?? {}), heroPosition, localTeam),
     minimapObjectCount: minimap ? Object.keys(minimap).length : 0,
     sourceEvents: raw.events ?? [],
     draft: inHeroSelection ? draft : undefined,
