@@ -95,6 +95,13 @@ export interface ItemCandidateKnowledge {
   description?: string;
 }
 
+export interface DraftHeroCandidate {
+  name: string;
+  internalName: string;
+  roles: string[];
+  threatTags: string[];
+}
+
 export interface MatchKnowledge {
   patch: string;
   clientVersion: number;
@@ -129,6 +136,7 @@ function optionalText(value: string | null): string | undefined {
 export class DotaKnowledgeStore {
   readonly #database: Database;
   readonly #heroes = new Map<string, StoredHeroKnowledge>();
+  readonly #heroList: StoredHeroKnowledge[] = [];
   readonly #items = new Map<string, StoredItemKnowledge>();
   readonly #popularItems = new Map<string, StoredItemCandidate[]>();
   readonly patch: PatchRow;
@@ -164,6 +172,7 @@ export class DotaKnowledgeStore {
           description: compactDescription(ability.description),
         })),
       };
+      this.#heroList.push(hero);
       this.#heroes.set(normalizedKey(row.internal_name), hero);
       this.#heroes.set(normalizedKey(row.display_name), hero);
     }
@@ -221,6 +230,16 @@ export class DotaKnowledgeStore {
       database.close();
       throw error;
     }
+  }
+
+  availableDraftHeroes(state: SemanticGameState): DraftHeroCandidate[] {
+    const unavailable = new Set<string>();
+    for (const entry of [...(state.draft?.picks ?? []), ...(state.draft?.bans ?? [])]) {
+      unavailable.add(normalizedKey(entry.internalName ?? entry.hero));
+    }
+    return this.#heroList
+      .filter((hero) => !unavailable.has(normalizedKey(hero.internalName)))
+      .map(({ name, internalName, roles, threatTags }) => ({ name, internalName, roles, threatTags }));
   }
 
   contextFor(state: SemanticGameState): MatchKnowledge {

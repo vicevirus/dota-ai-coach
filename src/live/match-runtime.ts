@@ -9,6 +9,7 @@ import { routeEvent } from "../events/routing.ts";
 import type { DetectedGameEvent } from "../events/types.ts";
 import { CoachScheduler, type CoachSchedulerStatus } from "../scheduler/coach-scheduler.ts";
 import { EnemyTracker } from "../state/enemy-tracker.ts";
+import { enrichMacroState } from "../state/macro-state.ts";
 import { normalizeGameState, type SemanticDraftState, type SemanticGameState } from "../state/normalize.ts";
 import { RawStateStore } from "../state/raw-store.ts";
 
@@ -41,7 +42,6 @@ export interface MatchRuntimeStatus {
   localTeam?: number;
   draftAvailable: boolean;
   draft?: SemanticDraftState;
-  draftSource?: "gsi" | "vision";
   model?: string;
   scheduler?: CoachSchedulerStatus;
   latestDecision?: PublishedCoachDecision;
@@ -76,7 +76,6 @@ export class LiveMatchRuntime {
   #latestState: SemanticGameState | undefined;
   #latestObservedAtMs = 0;
   #hasObservedGsi = false;
-  #draftVision: SemanticDraftState | undefined;
   #bufferedEvents: DetectedGameEvent[] = [];
   #matchId: string | undefined;
   #knownRealMatchId: string | undefined;
@@ -94,8 +93,8 @@ export class LiveMatchRuntime {
 
   constructor(options: MatchRuntimeOptions) {
     this.#options = {
-      macroIntervalMs: options.macroIntervalMs ?? 15_000,
-      dangerQuietWindowMs: options.dangerQuietWindowMs ?? 5_000,
+      macroIntervalMs: options.macroIntervalMs ?? 30_000,
+      dangerQuietWindowMs: options.dangerQuietWindowMs ?? 1_500,
       ...options,
     };
     this.#engineFactory = options.engineFactory;
@@ -113,9 +112,6 @@ export class LiveMatchRuntime {
       localTeam: this.#latestState?.me.team,
       draftAvailable: this.#latestState?.draft !== undefined,
       draft: this.#latestState?.draft,
-      draftSource: this.#latestState?.draft
-        ? Object.keys(this.#rawStore.current.draft ?? {}).length > 0 ? "gsi" : "vision"
-        : undefined,
       model: this.#scheduler?.status.model,
       scheduler: this.#scheduler?.status,
       latestDecision: this.#latestDecision,
@@ -130,17 +126,9 @@ export class LiveMatchRuntime {
     const transition = this.#rawStore.ingest(payload);
     this.#hasObservedGsi = true;
     this.#latestObservedAtMs = observedAtMs;
-    if (transition.state.map?.game_state !== "DOTA_GAMERULES_STATE_HERO_SELECTION") this.#draftVision = undefined;
     return this.#processCurrentState(transition.version, observedAtMs);
   }
 
-  ingestDraftVision(draft: SemanticDraftState, observedAtMs = performance.now()): GsiIngestResult | undefined {
-    if (this.#disposed) throw new Error("Live match runtime is disposed");
-    if (!this.#hasObservedGsi || this.#rawStore.current.map?.game_state !== "DOTA_GAMERULES_STATE_HERO_SELECTION") return undefined;
-    this.#draftVision = draft;
-    const transition = this.#rawStore.ingest({});
-    return this.#processCurrentState(transition.version, observedAtMs);
-  }
 
   requestManual(reason?: string): boolean {
     if (!this.#scheduler) return false;
@@ -160,7 +148,6 @@ export class LiveMatchRuntime {
     this.#bufferedEvents = [];
     this.#latestState = undefined;
     this.#knownRealMatchId = undefined;
-    this.#draftVision = undefined;
     this.#nextStartAttemptAtMs = 0;
     this.#rawStore.clear();
     return true;
@@ -176,7 +163,7 @@ export class LiveMatchRuntime {
   }
 
   #processCurrentState(version: number, observedAtMs: number): GsiIngestResult {
-    const normalized = normalizeGameState(this.#rawStore.current, version, this.#draftVision);
+    const normalized = normalizeGameState(this.#rawStore.current, version);
     if (!normalized) return { stateVersion: version, semantic: false, matchActive: this.#scheduler !== undefined, detectedEvents: [] };
 
     const incomingRealMatchId = realMatchId(normalized);
@@ -185,11 +172,10 @@ export class LiveMatchRuntime {
       this.#detector.reset();
       this.#enemyTracker.reset();
       this.#bufferedEvents = [];
-      this.#draftVision = undefined;
     }
     if (incomingRealMatchId) this.#knownRealMatchId = incomingRealMatchId;
 
-    const state = this.#enemyTracker.enrich(normalized, observedAtMs);
+    const state = enrichMacroState(this.#enemyTracker.enrich(normalized, observedAtMs));
     this.#latestState = state;
     const events = this.#detector.ingest(state, observedAtMs);
     let restartQuietWindow = false;

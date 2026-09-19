@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCoachPrompt, buildCombatReadinessPrompt } from "../src/coach/context.ts";
+import type { DecisionsResponse } from "@openrouter/sdk/models";
+import { z } from "zod";
+import { JevCoachEngine } from "../src/coach/jev-coach.ts";
 import { DotaKnowledgeStore } from "../src/knowledge/store.ts";
 import type { SemanticGameState } from "../src/state/normalize.ts";
 
@@ -57,7 +59,7 @@ function state(): SemanticGameState {
   };
 }
 
-test("loads current-patch hero and item mechanics into the coach prompt", () => {
+test("loads current-patch mechanics and excludes unavailable draft heroes", () => {
   const knowledge = DotaKnowledgeStore.open();
   try {
     const semantic = state();
@@ -76,83 +78,119 @@ test("loads current-patch hero and item mechanics into the coach prompt", () => 
     assert.equal("sourceSha256" in context, false);
     assert.ok(meepo?.abilities.some((ability) => ability.description));
 
-    const request = {
-      requestId: "knowledge:12",
+    semantic.draft = {
+      activeTeam: 2,
+      isPick: true,
+      picks: [{ type: "pick", team: 2, order: 0, hero: "meepo", internalName: "npc_dota_hero_meepo" }],
+      bans: [{ type: "ban", team: 3, order: 0, hero: "largo", internalName: "npc_dota_hero_largo" }],
+    };
+    const available = knowledge.availableDraftHeroes(semantic);
+    assert.ok(available.length > 100);
+    assert.equal(available.some((hero) => hero.internalName === "npc_dota_hero_meepo"), false);
+    assert.equal(available.some((hero) => hero.internalName === "npc_dota_hero_largo"), false);
+    assert.ok(available.some((hero) => hero.name === "Axe" && hero.roles.length > 0));
+  } finally {
+    knowledge.close();
+  }
+});
+
+test("JEV receives current-patch enemy mechanics for fight and item decisions", async () => {
+  const knowledge = DotaKnowledgeStore.open();
+  let sentState: unknown;
+  try {
+    const engine = JevCoachEngine.create({
+      knowledge,
+      runDecisions: async (request) => {
+        sentState = request.state;
+        assert.match(request.questions.item?.instructions ?? "", /matchupFacts/);
+        const answers: DecisionsResponse["answers"] = {};
+        for (const [name, question] of Object.entries(request.questions)) {
+          if (question.type === "choice") {
+            const choice = Object.keys(question.criteria)[0];
+            if (!choice) throw new Error(`Question ${name} had no choices`);
+            answers[name] = { type: "choice", choice, confidence: 0.8 };
+          } else if (question.type === "noul") {
+            answers[name] = { type: "noul", noul: 0.8 };
+          }
+        }
+        return {
+          model: "typesafe/jev-1.13-20260917",
+          answers,
+          usage: { inputTokens: 900, outputTokens: 60 },
+        };
+      },
+    });
+
+    await engine.prompt({
+      requestId: "matchup:1",
+      state: state(),
+      trigger: { priority: "P1", reason: "Largo stayed missing from mid", stateVersion: 12, events: [] },
+    }, () => undefined);
+
+    const parsedState = z.object({
+      matchupFacts: z.array(z.object({
+        hero: z.string(),
+        keyAbilities: z.array(z.object({ name: z.string(), tags: z.array(z.string()) })),
+      })),
+    }).parse(sentState);
+    const largo = parsedState.matchupFacts.find((hero) => hero.hero === "Largo");
+    assert.ok(largo?.keyAbilities.some((ability) => ability.name === "Frogstomp" && ability.tags.includes("stun")));
+    assert.ok(largo?.keyAbilities.some((ability) => ability.name === "Catchy Lick" && ability.tags.includes("dispel")));
+  } finally {
+    knowledge.close();
+  }
+});
+
+test("JEV draft coaching selects only heroes still available from GSI", async () => {
+  const knowledge = DotaKnowledgeStore.open();
+  try {
+    const semantic = state();
+    semantic.me.hero = "unselected";
+    semantic.me.internalName = "";
+    semantic.draft = {
+      activeTeam: 2,
+      isPick: true,
+      remainingSeconds: 14,
+      picks: [{ type: "pick", team: 2, order: 0, hero: "meepo", internalName: "npc_dota_hero_meepo" }],
+      bans: [{ type: "ban", team: 3, order: 0, hero: "largo", internalName: "npc_dota_hero_largo" }],
+    };
+    const engine = JevCoachEngine.create({
+      knowledge,
+      runDecisions: async (request) => {
+        const question = request.questions.draftHero;
+        if (!question || question.type !== "choice") throw new Error("Missing draft hero choice");
+        const entries = Object.entries(question.criteria);
+        assert.equal(entries.some(([, criterion]) => String(criterion).startsWith("Meepo:")), false);
+        assert.equal(entries.some(([, criterion]) => String(criterion).startsWith("Largo:")), false);
+        const axe = entries.find(([, criterion]) => String(criterion).startsWith("Axe:"));
+        if (!axe) throw new Error("Axe was not an available draft candidate");
+        return {
+          model: "typesafe/jev-1.13-20260917",
+          answers: { draftHero: { type: "choice", choice: axe[0], confidence: 0.82 } },
+          usage: { inputTokens: 1_200, outputTokens: 20 },
+        };
+      },
+    });
+
+    const inference = await engine.prompt({
+      requestId: "draft:1",
       state: semantic,
-      trigger: { priority: "P3" as const, reason: "PERIODIC", stateVersion: 12, events: [] },
-      combatReadiness: {
-        powerState: "stable" as const,
-        fightReadiness: "conditional" as const,
-        confidence: "medium" as const,
-        reasons: ["Blink Dagger is ready"],
-        risks: ["Largo is missing"],
-        engageOnlyIf: "Largo shows without nearby support",
-        targetPriority: null,
-        deathReview: null,
-      },
-    };
-    const prompt = buildCoachPrompt(request, context);
-    assert.match(prompt, /"patch":"7\.41e"/);
-    assert.match(prompt, /"name":"Frogstomp"/);
-    assert.match(prompt, /"name":"Blink Dagger"/);
-    assert.match(prompt, /"missingSeconds":7/);
-    assert.match(prompt, /"itemCandidates":/);
-    assert.match(prompt, /Explicitly decide TP\/rotate\/fight versus farm/);
-    assert.match(prompt, /local player's highest-win-chance course/);
-    assert.match(prompt, /"assignedRole":null/);
-    assert.match(prompt, /"fightReadiness":"conditional"/);
-    const analystPrompt = buildCombatReadinessPrompt(request, context);
-    assert.match(analystPrompt, /"ownerPath":"local","slot":"slot0","ready":true/);
-    assert.match(analystPrompt, /"name":"Blink Dagger"/);
-
-    semantic.knownEnemies[0] = {
-      ...semantic.knownEnemies[0]!,
-      visible: false,
-      lifeState: "dead",
-      lifeStateConfidence: "inferred",
-      deathClockTime: 850,
-      deathSecondsAgo: 0,
-      confirmedDeadUntilClockTime: 860,
-    };
-    semantic.recentEnemyDeaths = [{
-      id: "enemy-death:850:5",
-      playerId: 5,
-      hero: "largo",
-      deathClockTime: 850,
-      secondsAgo: 0,
-      confirmedDead: true,
-      association: "identified",
-    }];
-    semantic.laneSafety = {
-      lane: "bottom",
-      alliedCreepsNearby: 0,
-      enemyCreepsNearby: 4,
-      nearestEnemyTower: {
-        name: "npc_dota_badguys_tower2_bot",
-        lane: "bottom",
-        distance: 1_200,
-        position: { x: 500, y: 500 },
-      },
-      enemyTeleportThreat: true,
-      towerDiveRisk: true,
-      unsupportedPush: true,
-    };
-    const awarePrompt = buildCoachPrompt({ ...request, state: semantic }, context);
-    assert.match(awarePrompt, /"state":"dead","confidence":"inferred"/);
-    assert.match(awarePrompt, /"confirmedDead":true/);
-    assert.match(awarePrompt, /"enemyTeleportThreat":true/);
-    assert.match(awarePrompt, /"unsupportedPush":true/);
-
-    semantic.me.level = 1;
-    semantic.map.clockTime = 30;
-    semantic.map.gameTime = 30;
-    const openingPrompt = buildCoachPrompt({ ...request, state: semantic }, context);
-    const openingAnalystPrompt = buildCombatReadinessPrompt({ ...request, state: semantic }, context);
-    assert.match(openingPrompt, /"enemyLevels":"not_exposed_by_gsi"/);
-    assert.match(openingPrompt, /"enemyUltimateAvailability":"not_plausible_without_cast_evidence"/);
-    assert.match(openingPrompt, /No enemy ultimate and no unsupported lethal\/burst claim/);
-    assert.match(openingAnalystPrompt, /"enemyUltimateAvailability":"not_plausible_without_cast_evidence"/);
-    assert.match(openingAnalystPrompt, /Enemy levels are unknown; obey progression/);
+      trigger: { priority: "P1", reason: "Draft state changed", stateVersion: semantic.version, events: [] },
+    }, () => undefined);
+    assert.deepEqual(JSON.parse(inference.text), {
+      decision: "ACT",
+      action: "Pick Axe.",
+      speak: "Pick Axe.",
+      reason: "Axe best fits the supplied current draft and patch-role evidence.",
+      cancelWhen: [],
+      horizonSeconds: 14,
+      urgency: "normal",
+      threat: null,
+      opportunity: null,
+      itemPlan: null,
+      macroJob: null,
+      lanePlan: null,
+    });
   } finally {
     knowledge.close();
   }

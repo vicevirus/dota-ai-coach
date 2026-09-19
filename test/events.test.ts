@@ -44,36 +44,7 @@ function state(version: number, overrides: Partial<SemanticGameState["me"]> = {}
   };
 }
 
-test("detects a rolling-window HP collapse once during its cooldown", () => {
-  const detector = new EventDetector();
-  assert.deepEqual(detector.ingest(state(1), 0), []);
-  assert.deepEqual(detector.ingest(state(2, { hpPct: 85 }), 250), []);
 
-  const collapse = detector.ingest(state(3, { hpPct: 70 }), 500);
-  assert.deepEqual(collapse.map((event) => [event.kind, event.priority]), [["PLAYER_HP_SPIKE_DOWN", "P0"]]);
-  assert.deepEqual(detector.ingest(state(4, { hpPct: 60 }), 750), []);
-});
-
-test("emits status transitions without repeating unchanged status", () => {
-  const detector = new EventDetector();
-  detector.ingest(state(1), 0);
-
-  const applied = detector.ingest(state(2, { statuses: ["stunned"] }), 100);
-  assert.equal(applied[0]?.kind, "STATUS_APPLIED");
-  assert.equal(applied[0]?.priority, "P0");
-  assert.deepEqual(detector.ingest(state(3, { statuses: ["stunned"] }), 200), []);
-
-  const cleared = detector.ingest(state(4), 300);
-  assert.equal(cleared[0]?.kind, "STATUS_CLEARED");
-  assert.equal(cleared[0]?.priority, "P1");
-});
-
-test("does not escalate spawn statuses during respawn", () => {
-  const detector = new EventDetector();
-  detector.ingest(state(1, { alive: false, hpPct: 0 }), 0);
-  const events = detector.ingest(state(2, { alive: true, statuses: ["disarmed"] }), 100);
-  assert.deepEqual(events.map((event) => event.kind), ["PLAYER_RESPAWNED"]);
-});
 
 test("debounces vision flicker and emits only sustained disappearance", () => {
   const detector = new EventDetector();
@@ -189,29 +160,45 @@ test("routes danger into settled reassessment without producing local alerts", (
   const routed = (kind: GameEventKind, priority: "P0" | "P1", facts: DetectedGameEvent["facts"] = {}) =>
     routeEvent({ id: kind, kind, priority, stateVersion: 1, observedAtMs: 500, summary: kind, facts });
 
-  assert.deepEqual(routed("STATUS_APPLIED", "P0", { status: "stunned" }), {
-    requestStrategic: false,
-    restartQuietWindow: true,
-  });
-  assert.equal(routed("PLAYER_HP_SPIKE_DOWN", "P0", { toHpPct: 31 }).requestStrategic, false);
-  assert.equal(routed("PLAYER_LOW_HEALTH", "P0", { hpPct: 24 }).requestStrategic, false);
   assert.equal(routed("ENEMY_BECAME_VISIBLE", "P0", { hero: "axe" }).restartQuietWindow, true);
   assert.equal(routed("ENEMY_BECAME_VISIBLE", "P1", { hero: "axe" }).restartQuietWindow, false);
 
   assert.equal(routed("ENEMY_DISAPPEARED", "P1").requestStrategic, false);
-  assert.equal(routed("ENEMY_DISAPPEARED", "P1", { sameLane: true, distance: 4_000 }).requestStrategic, false);
+  assert.equal(routed("ENEMY_DISAPPEARED", "P1", { sameLane: true, distance: 4_000 }).requestStrategic, true);
   assert.equal(routed("ENEMY_DISAPPEARED", "P1", { sameLane: false, distance: 6_000 }).requestStrategic, false);
   assert.equal(routed("ENEMY_LANE_CHANGED", "P1", { enteredPlayerLane: true, distance: 6_000 }).requestStrategic, true);
   assert.equal(routed("ITEM_ADDED", "P1").requestStrategic, false);
   assert.equal(routed("PLAYER_DIED", "P1").requestStrategic, true);
   assert.equal(routed("PLAYER_RESPAWNED", "P1").requestStrategic, true);
   assert.equal(routed("ENEMY_DIED", "P1", { hero: "axe" }).requestStrategic, true);
-  assert.equal(routed("IMPORTANT_ITEM_USED", "P1").restartQuietWindow, true);
-  assert.equal(routed("ULTIMATE_USED", "P1").restartQuietWindow, true);
+  assert.equal(routed("STRUCTURE_FELL", "P1", { lane: "mid" }).requestStrategic, true);
+  assert.equal(routed("ROSHAN_STATE_CHANGED", "P1", { alive: true }).requestStrategic, true);
+  assert.equal(routed("IMPORTANT_ITEM_USED", "P1").restartQuietWindow, false);
+  assert.equal(routed("ULTIMATE_USED", "P1").restartQuietWindow, false);
   assert.deepEqual(routed("SOURCE_GAME_EVENT", "P1"), {
     requestStrategic: false,
     restartQuietWindow: false,
   });
+});
+
+test("turns tower and Roshan transitions into strategic events", () => {
+  const detector = new EventDetector();
+  const opening = state(1);
+  opening.structures = {
+    alliedTowers: [],
+    enemyTowers: [{ name: "dire_mid_t1", team: 3, lane: "mid", position: { x: 2_400, y: 2_100 } }],
+  };
+  opening.objectives = { roshan: { alive: false, state: "dead" } };
+  detector.ingest(opening, 0);
+
+  const changed = state(2);
+  changed.structures = { alliedTowers: [], enemyTowers: [] };
+  changed.objectives = { roshan: { alive: true, state: "alive" } };
+  const events = detector.ingest(changed, 100);
+  assert.deepEqual(events.map((event) => [event.kind, event.facts]), [
+    ["STRUCTURE_FELL", { name: "dire_mid_t1", team: 3, relation: "enemy", lane: "mid" }],
+    ["ROSHAN_STATE_CHANGED", { alive: true, state: "alive" }],
+  ]);
 });
 
 test("emits a strategic enemy-death transition once", () => {

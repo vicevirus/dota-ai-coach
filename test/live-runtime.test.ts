@@ -23,6 +23,7 @@ class ImmediateEngine implements CoachInferenceEngine {
       threat: null,
       opportunity: null,
       itemPlan: null,
+      lanePlan: null,
     });
     onTextDelta(result);
     return {
@@ -55,7 +56,7 @@ async function waitForRequestCount(engine: ImmediateEngine, count: number): Prom
   throw new Error(`Engine request count did not reach ${count}`);
 }
 
-function payload(matchId: string, gameState: string, health = 700): unknown {
+function payload(matchId: string, gameState: string, health = 700, minimap: Record<string, unknown> = {}): unknown {
   return {
     auth: { token: "dota-ai-coach-local" },
     map: {
@@ -71,6 +72,8 @@ function payload(matchId: string, gameState: string, health = 700): unknown {
       name: "npc_dota_hero_meepo",
       alive: true,
       level: 1,
+      xpos: 0,
+      ypos: 0,
       health,
       max_health: 700,
       mana: 300,
@@ -78,7 +81,7 @@ function payload(matchId: string, gameState: string, health = 700): unknown {
     },
     abilities: {},
     items: {},
-    minimap: {},
+    minimap,
   };
 }
 
@@ -198,37 +201,8 @@ test("expires a stopped GSI stream and starts the next match from clean state", 
   await runtime.dispose();
 });
 
-test("uses visible draft observations when player GSI hides the draft", async () => {
-  const engine = new ImmediateEngine();
-  const runtime = new LiveMatchRuntime({
-    macroIntervalMs: 60_000,
-    engineFactory: async () => engine,
-  });
-  const initial = runtime.ingest({
-    auth: { token: "dota-ai-coach-local" },
-    map: { matchid: "88", game_state: "DOTA_GAMERULES_STATE_HERO_SELECTION" },
-    player: { team_name: "radiant" },
-    hero: { id: 0 },
-    draft: {},
-  }, 0);
-  assert.equal(initial.semantic, false);
 
-  const observed = runtime.ingestDraftVision({
-    picks: [
-      { type: "pick", team: 2, order: 0, hero: "crystal maiden" },
-      { type: "pick", team: 3, order: 0, hero: "axe" },
-    ],
-    bans: [{ type: "ban", team: 2, order: 0, hero: "lina" }],
-  }, 100);
-  assert.equal(observed?.semantic, true);
-  await engine.firstPrompt.promise;
-  assert.equal(runtime.status.draftSource, "vision");
-  assert.deepEqual(engine.requests[0]?.state.draft?.picks.map((entry) => entry.hero), ["crystal maiden", "axe"]);
-
-  await runtime.dispose();
-});
-
-test("suppresses reactive inference during danger and reassesses once after quiet", async () => {
+test("suppresses inference for a newly visible nearby enemy and reassesses after quiet", async () => {
   const engine = new ImmediateEngine();
   const runtime = new LiveMatchRuntime({
     macroIntervalMs: 60_000,
@@ -240,15 +214,19 @@ test("suppresses reactive inference during danger and reassesses once after quie
   await engine.firstPrompt.promise;
   assert.equal(engine.promptCount, 1);
 
-  runtime.ingest(payload("42", "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS", 500), 100);
-  runtime.ingest(payload("42", "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS", 200), 1_200);
+  runtime.ingest(payload("42", "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS", 700, {
+    axe: { name: "npc_dota_hero_axe", team: 3, xpos: 300, ypos: 400 },
+  }), 100);
+  runtime.ingest(payload("42", "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS", 700, {
+    axe: { name: "npc_dota_hero_axe", team: 3, xpos: 300, ypos: 400 },
+  }), 1_200);
   assert.equal(engine.promptCount, 1);
 
   await new Promise((resolve) => setTimeout(resolve, 35));
   assert.equal(engine.promptCount, 2);
   assert.equal(engine.requests[1]?.trigger.priority, "P2");
   assert.equal(engine.requests[1]?.trigger.reason, "Post-danger strategic reassessment");
-  assert.equal(Math.round(engine.requests[1]?.state.me.hpPct ?? 0), 29);
+  assert.equal(engine.requests[1]?.state.knownEnemies[0]?.visible, true);
 
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(engine.promptCount, 2);
@@ -323,6 +301,8 @@ test("carries drafted enemy memory into live inference and clears it with danger
     lifeState: "unknown",
     lastSeenClockTime: 100,
     missingSeconds: 9.5,
+    movementDirection: "unknown",
+    lastRegion: "mid_lane",
     lastPosition: { x: 300, y: 400 },
     lastLane: "mid",
   });

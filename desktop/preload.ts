@@ -1,17 +1,9 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { AiSettingsInput, PublicAiSettings } from "./ai-settings.ts";
 
-export interface SetupProviderOption {
-  id: AiSettingsInput["provider"];
-  label: string;
-  defaultModel: string;
-  requiresKey: boolean;
-}
 
 export interface SetupLoadResult {
   settings?: PublicAiSettings;
-  providers: SetupProviderOption[];
-  thinkingLevels: AiSettingsInput["thinkingLevel"][];
   startupError?: string;
 }
 

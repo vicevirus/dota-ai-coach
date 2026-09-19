@@ -6,6 +6,8 @@ export const coachDecisionSchema = z.object({
   decision: z.enum(["NO_CHANGE", "ACT", "WARNING", "FIGHT", "OBJECTIVE"]),
   action: z.string().trim().min(1).max(300),
   speak: z.string().trim().max(120),
+  reason: z.string().trim().min(1).max(300).default("No additional macro evidence supplied."),
+  cancelWhen: z.array(z.string().trim().min(1).max(180)).max(4).default([]),
   horizonSeconds: z.number().int().min(1).max(180),
   urgency: z.enum(["low", "normal", "high", "critical"]),
   threat: z.object({
@@ -20,6 +22,29 @@ export const coachDecisionSchema = z.object({
   itemPlan: z.object({
     nextItem: z.string().trim().min(1).max(60),
     reason: z.string().trim().min(1).max(240),
+    timing: z.string().trim().min(1).max(180).default("Complete before the next committed macro move."),
+  }).nullable(),
+  macroJob: z.object({
+    label: z.enum(["farming_core", "mid_tempo", "space_maker", "support", "pressure_core", "flexible"]),
+    rationale: z.string().trim().min(1).max(240),
+    farmPriority: z.enum(["high", "medium", "low"]),
+  }).nullable().default(null),
+  lanePlan: z.object({
+    currentLane: z.enum(["top", "mid", "bottom", "between_lanes"]),
+    recommendedLane: z.enum(["top", "mid", "bottom"]),
+    position: z.object({ x: z.number(), y: z.number() }).nullable(),
+    reason: z.string().trim().min(1).max(300),
+    team: z.array(z.object({
+      hero: z.string().trim().min(1).max(40),
+      lane: z.enum(["top", "mid", "bottom", "between_lanes"]),
+      position: z.object({ x: z.number(), y: z.number() }).nullable(),
+    })).max(5),
+    opponents: z.array(z.object({
+      hero: z.string().trim().min(1).max(40),
+      lane: z.enum(["top", "mid", "bottom", "between_lanes", "unknown"]),
+      visibility: z.enum(["visible", "missing", "dead"]),
+      position: z.object({ x: z.number(), y: z.number() }).nullable(),
+    })).max(5),
   }).nullable(),
 });
 export const combatReadinessSchema = z.object({
@@ -51,11 +76,15 @@ export type CoachPhase = "draft" | "live";
 
 export interface CurrentPlan {
   action: string;
+  reason: string;
+  cancelWhen: string[];
   createdAtMs: number;
   horizonSeconds: number;
   threat: CoachDecision["threat"];
   opportunity: CoachDecision["opportunity"];
   itemPlan: CoachDecision["itemPlan"];
+  lanePlan: CoachDecision["lanePlan"];
+  macroJob: CoachDecision["macroJob"];
 }
 
 export interface CoachTrigger {
@@ -71,7 +100,6 @@ export interface CoachInferenceRequest {
   previousState?: SemanticGameState;
   trigger: CoachTrigger;
   currentPlan?: CurrentPlan;
-  combatReadiness?: CombatReadinessAssessment;
 }
 
 export interface CoachInferenceUsage {

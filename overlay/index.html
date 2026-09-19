@@ -11,15 +11,12 @@
   </head>
   <body>
     <main id="overlay" class="overlay is-connecting" data-urgency="normal" aria-live="polite">
-      <div class="accent-rail" aria-hidden="true">
-        <span class="rail-core"></span>
-      </div>
-
+      <span class="accent-rail" aria-hidden="true"></span>
       <section class="panel">
         <header class="header">
           <div class="identity">
             <span class="mark" aria-hidden="true"><i></i></span>
-            <span class="title">LIVE COACH</span>
+            <span class="title">MACRO COACH</span>
             <span id="mode" class="mode">CONNECTING</span>
           </div>
           <div class="telemetry">
@@ -30,16 +27,29 @@
 
         <div class="content">
           <div id="thinking" class="thinking" hidden>
-            <span></span><span></span><span></span>
-            <b>READING THE FIGHT</b>
+            <span></span><span></span><span></span><b>READING THE MAP</b>
           </div>
-          <p id="advice" class="advice">Waiting for Dota…</p>
-          <p id="action" class="action">Start the coach, then enter a match.</p>
-          <div id="details" class="details">
-            <p id="detail-threat" hidden><b>WATCH</b><span></span></p>
-            <p id="detail-opportunity" hidden><b>WINDOW</b><span></span></p>
-            <p id="detail-item" hidden><b>NEXT ITEM</b><span></span></p>
-          </div>
+
+          <section class="plan-card">
+            <span class="section-label">CURRENT PLAN</span>
+            <p id="advice" class="advice">Waiting for Dota…</p>
+            <p id="action" class="action">Start the coach, then enter a match.</p>
+          </section>
+
+          <aside id="details" class="details">
+            <div id="detail-reason" class="detail detail-reason" hidden>
+              <b>WHY</b><span></span>
+            </div>
+            <div id="detail-cancel" class="detail detail-cancel" hidden>
+              <b>CANCEL IF</b><span></span>
+            </div>
+            <div id="detail-map" class="detail" hidden>
+              <b>MAP</b><span></span>
+            </div>
+            <div id="detail-item" class="detail" hidden>
+              <b>TIMING</b><span></span>
+            </div>
+          </aside>
         </div>
 
         <footer class="footer">

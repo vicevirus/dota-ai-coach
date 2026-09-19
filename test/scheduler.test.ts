@@ -140,11 +140,12 @@ const validDecision = JSON.stringify({
   decision: "FIGHT",
   action: "retreat_then_farm_safe_triangle",
   speak: "Retreat, then farm triangle; Axe can Blink Call.",
-  horizonSeconds: 15,
+  horizonSeconds: 30,
   urgency: "critical",
   threat: { hero: "Axe", danger: "Blink Call starts a lethal chain" },
   opportunity: null,
   itemPlan: null,
+  lanePlan: null,
 });
 
 const noChangeDecision = (horizonSeconds: number) => JSON.stringify({
@@ -156,6 +157,7 @@ const noChangeDecision = (horizonSeconds: number) => JSON.stringify({
   threat: null,
   opportunity: null,
   itemPlan: null,
+  lanePlan: null,
 });
 
 const draftDecision = JSON.stringify({
@@ -167,6 +169,7 @@ const draftDecision = JSON.stringify({
   threat: null,
   opportunity: null,
   itemPlan: null,
+  lanePlan: null,
 });
 
 async function settle(): Promise<void> {
@@ -186,7 +189,7 @@ test("P0 aborts stale macro inference without buying a replacement, while a lane
   scheduler.observe(state(1), []);
   scheduler.requestPeriodic();
   await engine.waitForCalls(1);
-  scheduler.observe(state(2, 60), [event(2, "PLAYER_HP_SPIKE_DOWN", "P0", "HP collapsed")]);
+  scheduler.observe(state(2, 60), [event(2, "ENEMY_BECAME_VISIBLE", "P0", "Axe appeared nearby")]);
   await settle();
   assert.equal(engine.abortCount, 1);
   assert.equal(engine.calls.length, 1);
@@ -204,7 +207,7 @@ test("P0 aborts stale macro inference without buying a replacement, while a lane
 test("post-danger reassessment enters inference only as P2", async () => {
   const engine = new FakeEngine();
   const scheduler = new CoachScheduler(engine, { matchId: "42", onDecision: () => {} });
-  scheduler.observe(state(1), [event(1, "STATUS_APPLIED", "P0", "Stunned")]);
+  scheduler.observe(state(1), [event(1, "ENEMY_BECAME_VISIBLE", "P0", "Axe appeared nearby")]);
   assert.equal(engine.calls.length, 0);
   scheduler.requestManual("Post-danger strategic reassessment");
   await engine.waitForCalls(1);
@@ -214,7 +217,7 @@ test("post-danger reassessment enters inference only as P2", async () => {
   await scheduler.dispose();
 });
 
-test("gates P3 evaluations between 15 and 30 seconds, including NO_CHANGE", async () => {
+test("gates periodic evaluations by the active 25–40 second macro horizon", async () => {
   let now = 0;
   const engine = new FakeEngine();
   const scheduler = new CoachScheduler(engine, { matchId: "42", now: () => now, onDecision: () => {} });
@@ -224,20 +227,20 @@ test("gates P3 evaluations between 15 and 30 seconds, including NO_CHANGE", asyn
   engine.calls[0]?.resolve(validDecision);
   await settle();
 
-  now = 14_999;
+  now = 29_999;
   scheduler.observe(state(2), []);
   scheduler.requestPeriodic();
   assert.equal(engine.calls.length, 1);
-  now = 15_000;
+  now = 30_000;
   scheduler.requestPeriodic();
   await engine.waitForCalls(2);
   engine.calls[1]?.resolve(noChangeDecision(30));
   await settle();
 
-  now = 44_999;
+  now = 59_999;
   scheduler.requestPeriodic();
   assert.equal(engine.calls.length, 2);
-  now = 45_000;
+  now = 60_000;
   scheduler.requestPeriodic();
   await engine.waitForCalls(3);
   engine.calls[2]?.resolve(noChangeDecision(15));
@@ -320,11 +323,12 @@ test("aggregates usage for ACT, NO_CHANGE, and invalid grounded responses", asyn
     decision: "FIGHT",
     action: "kill_axe_now",
     speak: "Kill Axe now.",
-    horizonSeconds: 15,
+    horizonSeconds: 30,
     urgency: "high",
     threat: null,
     opportunity: { hero: "Axe", confidence: "strong", condition: "Axe is weak" },
     itemPlan: null,
+    lanePlan: null,
   }));
   await settle();
 
@@ -371,11 +375,12 @@ test("enforces and publishes the combat-readiness analyst handoff", async () => 
     decision: "FIGHT",
     action: "take_the_next_fight",
     speak: "Take the next fight.",
-    horizonSeconds: 15,
+    horizonSeconds: 30,
     urgency: "high",
     threat: null,
     opportunity: null,
     itemPlan: null,
+    lanePlan: null,
   }), undefined, notReady);
   await settle();
   assert.equal(rejected.at(-1)?.reason, "invalid");
@@ -445,6 +450,7 @@ test("rejects an item plan completed while inference was running and immediately
     threat: null,
     opportunity: null,
     itemPlan: { nextItem: "Hurricane Pike", reason: "Create distance from Axe." },
+    lanePlan: null,
   }));
   await engine.waitForCalls(2);
 

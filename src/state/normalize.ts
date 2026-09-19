@@ -3,6 +3,7 @@ import {
   heroSchema,
   itemSchema,
   playerSchema,
+  roshanSchema,
   type GsiAbility,
   type GsiEvent,
   type GsiDraft,
@@ -11,7 +12,7 @@ import {
   type GsiMinimapObject,
 } from "../gsi/schemas.ts";
 import type { RawGameState } from "./raw-store.ts";
-import { locateMapLane, summarizeLaneSafety, type LaneSafetyState, type MapLane } from "./spatial.ts";
+import { locateMapLane, summarizeLaneSafety, type LaneSafetyState, type MapLane, type StrategicRegion } from "./spatial.ts";
 
 
 export interface SemanticAbilityState {
@@ -66,7 +67,45 @@ export interface KnownEnemyHero {
   lastSeenClockTime?: number;
   missingSeconds?: number;
   lastPosition?: { x: number; y: number };
+  previousPosition?: { x: number; y: number };
+  movementDirection?: "north" | "south" | "east" | "west" | "stationary" | "unknown";
+  lastRegion?: StrategicRegion;
   lastLane?: MapLane;
+}
+
+export interface MacroHeroPresence {
+  hero: string;
+  relation: "self" | "ally" | "enemy";
+  region: StrategicRegion;
+  lane: MapLane | "between_lanes" | "unknown";
+  visibility: "visible" | "missing" | "dead";
+  missingSeconds?: number;
+  movementDirection?: KnownEnemyHero["movementDirection"];
+}
+
+export interface MacroLaneOccupancy {
+  lane: MapLane;
+  allies: string[];
+  visibleEnemies: string[];
+  missingEnemies: string[];
+}
+
+export interface MacroMatchState {
+  phase: "opening" | "early" | "mid" | "late" | "unknown";
+  playerRegion: StrategicRegion;
+  presences: MacroHeroPresence[];
+  lanes: MacroLaneOccupancy[];
+  alliedShape: string;
+  enemyShape: string;
+  uncertainty: string[];
+  observedFacts: string[];
+}
+
+export interface SemanticStructureState {
+  name: string;
+  team: number;
+  lane?: MapLane;
+  position: { x: number; y: number };
 }
 
 export interface RecentEnemyDeath {
@@ -150,10 +189,26 @@ export interface SemanticGameState {
     abilities: SemanticAbilityState[];
     items: SemanticItemState[];
   };
+  objectives?: {
+    roshan: {
+      position?: { x: number; y: number };
+      alive?: boolean;
+      healthPct?: number;
+      spawnPhase?: number;
+      phaseTimeRemaining?: number;
+      state?: string;
+      stateEndSeconds?: number;
+    };
+  };
+  structures?: {
+    alliedTowers: SemanticStructureState[];
+    enemyTowers: SemanticStructureState[];
+  };
   visibleMinimapHeroes: VisibleMinimapHero[];
   knownEnemies: KnownEnemyHero[];
   recentEnemyDeaths: RecentEnemyDeath[];
   laneSafety: LaneSafetyState;
+  macro?: MacroMatchState;
   minimapObjectCount: number;
   sourceEvents: GsiEvent[];
   draft?: SemanticDraftState;
@@ -275,6 +330,27 @@ function normalizeVisibleHeroes(input: Record<string, GsiMinimapObject> | undefi
   return heroes;
 }
 
+function normalizeTowers(
+  input: Record<string, GsiMinimapObject> | undefined,
+  localTeam: number | undefined,
+): NonNullable<SemanticGameState["structures"]> {
+  const alliedTowers: SemanticStructureState[] = [];
+  const enemyTowers: SemanticStructureState[] = [];
+  if (!input || localTeam === undefined) return { alliedTowers, enemyTowers };
+  for (const [key, value] of Object.entries(input)) {
+    if (!value.image?.startsWith("minimap_tower") || value.team === undefined || value.xpos === undefined || value.ypos === undefined) continue;
+    const position = { x: value.xpos, y: value.ypos };
+    const tower: SemanticStructureState = {
+      name: value.unitname ?? key,
+      team: value.team,
+      lane: locateMapLane(position).lane,
+      position,
+    };
+    (value.team === localTeam ? alliedTowers : enemyTowers).push(tower);
+  }
+  return { alliedTowers, enemyTowers };
+}
+
 function draftEntries(team: 2 | 3, input: GsiDraftTeam | undefined): SemanticDraftEntry[] {
   if (!input) return [];
   const partial = new Map<string, { type: "pick" | "ban"; order: number; internalName?: string; heroId?: number }>();
@@ -335,6 +411,8 @@ export function normalizeGameState(
   const minimap = raw.minimap;
   const heroPosition = hero?.xpos !== undefined && hero.ypos !== undefined ? { x: hero.xpos, y: hero.ypos } : undefined;
   const localTeam = teamNumber(player?.team_name);
+  const roshanResult = roshanSchema.safeParse(raw.roshan);
+  const roshan = roshanResult.success ? roshanResult.data : undefined;
 
   return {
     version,
@@ -387,6 +465,20 @@ export function normalizeGameState(
       abilities: normalizeAbilities(raw.abilities),
       items: normalizeItems(raw.items),
     },
+    objectives: {
+      roshan: {
+        position: roshan?.xpos !== undefined && roshan.ypos !== undefined ? { x: roshan.xpos, y: roshan.ypos } : undefined,
+        alive: roshan?.alive,
+        healthPct: roshan?.health !== undefined && roshan.max_health !== undefined
+          ? percentage(roshan.health, roshan.max_health, undefined)
+          : undefined,
+        spawnPhase: roshan?.spawn_phase,
+        phaseTimeRemaining: roshan?.phase_time_remaining,
+        state: raw.map?.roshan_state,
+        stateEndSeconds: raw.map?.roshan_state_end_seconds,
+      },
+    },
+    structures: normalizeTowers(minimap, localTeam),
     visibleMinimapHeroes: normalizeVisibleHeroes(minimap),
     knownEnemies: [],
     recentEnemyDeaths: [],

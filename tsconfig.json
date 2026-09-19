@@ -21,10 +21,13 @@
     "src/scheduler/**/*.ts",
     "src/state/**/*.ts",
     "src/live-server.ts",
+    "scripts/compare-knowledge.ts",
+    "scripts/run-gsi-bot-match.ts",
     "test/state.test.ts",
     "test/events.test.ts",
     "test/scheduler.test.ts",
     "test/live-runtime.test.ts",
     "test/ai-settings.test.ts",
+    "test/jev-coach.test.ts",
   ]
 }

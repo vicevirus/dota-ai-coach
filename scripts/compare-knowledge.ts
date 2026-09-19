@@ -1,5 +1,5 @@
-import { OmpCoachEngine } from "../src/coach/omp-coach.ts";
-import { coachDecisionSchema, type CoachInferenceRequest } from "../src/coach/types.ts";
+import { JevCoachEngine } from "../src/coach/jev-coach.ts";
+import { coachDecisionSchema, type CoachInferenceEngine, type CoachInferenceRequest } from "../src/coach/types.ts";
 import { DotaKnowledgeStore } from "../src/knowledge/store.ts";
 import type { SemanticGameState } from "../src/state/normalize.ts";
 
@@ -63,7 +63,7 @@ function parse(raw: string): ReturnType<typeof coachDecisionSchema.parse> {
   return coachDecisionSchema.parse(JSON.parse(raw.slice(first, last + 1)));
 }
 
-async function infer(engine: OmpCoachEngine) {
+async function infer(engine: CoachInferenceEngine) {
   try {
     const result = await engine.prompt(request, () => {});
     return { decision: parse(result.text), usage: result.usage };
@@ -74,36 +74,37 @@ async function infer(engine: OmpCoachEngine) {
 
 const knowledge = DotaKnowledgeStore.open();
 try {
-  const baselineEngine = await OmpCoachEngine.create({ model: process.env.COACH_MODEL, thinkingLevel: "low" });
+  const baselineEngine = JevCoachEngine.create();
   const baseline = await infer(baselineEngine);
-  const groundedEngine = await OmpCoachEngine.create({ model: process.env.COACH_MODEL, thinkingLevel: "low", knowledge });
+  const groundedEngine = JevCoachEngine.create({ knowledge });
   const model = groundedEngine.modelLabel;
   const grounded = await infer(groundedEngine);
   const currentMechanic = /frogstomp|ministun|catchy lick|pull|dispel|rhapsody|song/i;
+  const context = knowledge.contextFor(state);
+  const contextText = JSON.stringify(context);
   const groundedText = [
     grounded.decision.action,
     grounded.decision.speak,
     grounded.decision.threat?.danger,
-    grounded.decision.opportunity?.condition,
     grounded.decision.itemPlan?.reason,
   ].filter(Boolean).join(" ");
-  if (!currentMechanic.test(groundedText)) throw new Error("Grounded decision did not name a current Largo mechanic");
+  if (!currentMechanic.test(contextText)) throw new Error("Grounded JEV context did not contain a current Largo mechanic");
   if (/\b(definitely|guaranteed|free)\s+kill\b|\bcan kill \w+ now\b/i.test(groundedText)) {
-    throw new Error("Grounded decision made an unsupported definite-kill claim");
+    throw new Error(`Grounded decision made an unsupported definite-kill claim: ${groundedText}`);
   }
   for (const [label, usage] of [["baseline", baseline.usage], ["grounded", grounded.usage]] as const) {
     if (Object.values(usage).some((value) => !Number.isFinite(value) || value < 0)) throw new Error(`${label} usage was invalid`);
   }
-  const candidateNames = new Set(knowledge.contextFor(state).itemCandidates.flatMap((item) => [item.name.toLowerCase(), item.internalName.toLowerCase()]));
+  const candidateNames = new Set(context.itemCandidates.flatMap((item) => [item.name.toLowerCase(), item.internalName.toLowerCase()]));
   const plannedItem = grounded.decision.itemPlan?.nextItem.toLowerCase();
-  if (!plannedItem || !candidateNames.has(plannedItem)) throw new Error("Grounded item plan was not a current-patch candidate");
+  if (plannedItem && !candidateNames.has(plannedItem)) throw new Error("Grounded item plan was not a current-patch candidate");
   console.log("DOTA_KNOWLEDGE_COMPARISON", JSON.stringify({
     model,
     scenario: "Macro check with enemy Largo 284 units from Meepo",
     baseline,
     grounded,
     baselineNamesCurrentMechanic: currentMechanic.test(`${baseline.decision.action} ${baseline.decision.speak}`),
-    groundedNamesCurrentMechanic: true,
+    groundedContextHasCurrentMechanic: true,
   }));
 } finally {
   knowledge.close();

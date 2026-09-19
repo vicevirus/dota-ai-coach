@@ -1,5 +1,19 @@
 export type MapLane = "top" | "mid" | "bottom";
 
+export type StrategicRegion =
+  | "top_lane"
+  | "mid_lane"
+  | "bottom_lane"
+  | "radiant_triangle"
+  | "dire_triangle"
+  | "radiant_jungle"
+  | "dire_jungle"
+  | "river"
+  | "roshan_river"
+  | "radiant_base"
+  | "dire_base"
+  | "unknown";
+
 export interface WorldPosition {
   x: number;
   y: number;
@@ -105,6 +119,25 @@ export function locateMapLane(position: WorldPosition): LaneLocation {
     lane: nearestDistance <= maximumLaneDistance ? nearestLane : undefined,
     distanceToLane: nearestDistance,
   };
+}
+
+const roshanPits: readonly WorldPosition[] = [
+  { x: -2_350, y: 1_850 },
+  { x: 2_350, y: -1_850 },
+];
+
+export function locateStrategicRegion(position: WorldPosition | undefined): StrategicRegion {
+  if (!position) return "unknown";
+  const { x, y } = position;
+  if (Math.hypot(x + 6_300, y + 6_000) <= 2_200) return "radiant_base";
+  if (Math.hypot(x - 6_300, y - 6_000) <= 2_200) return "dire_base";
+  if (roshanPits.some((pit) => Math.hypot(x - pit.x, y - pit.y) <= 1_350)) return "roshan_river";
+  const lane = locateMapLane(position);
+  if (lane.lane && lane.distanceToLane <= 750) return `${lane.lane}_lane`;
+  if (Math.abs(x + y) <= 1_050) return "river";
+  if (x >= 350 && y <= -350) return "radiant_triangle";
+  if (x <= -350 && y >= 350) return "dire_triangle";
+  return x + y < 0 ? "radiant_jungle" : "dire_jungle";
 }
 
 function roundedDistance(left: WorldPosition, right: WorldPosition): number {

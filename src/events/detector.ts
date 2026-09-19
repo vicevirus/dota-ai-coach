@@ -3,10 +3,6 @@ import type { MapLane } from "../state/spatial.ts";
 import { compareEventPriority, type DetectedGameEvent, type EventFact, type EventPriority, type GameEventKind } from "./types.ts";
 
 export interface EventDetectorOptions {
-  hpSpikeThresholdPct: number;
-  hpSpikeWindowMs: number;
-  hpSpikeCooldownMs: number;
-  lowHealthThresholdPct: number;
   nearbyEnemyDistance: number;
   visibilityCooldownMs: number;
   disappearanceGraceMs: number;
@@ -14,10 +10,6 @@ export interface EventDetectorOptions {
 }
 
 const defaultOptions: EventDetectorOptions = {
-  hpSpikeThresholdPct: 18,
-  hpSpikeWindowMs: 1_250,
-  hpSpikeCooldownMs: 1_000,
-  lowHealthThresholdPct: 25,
   nearbyEnemyDistance: 1_200,
   visibilityCooldownMs: 5_000,
   disappearanceGraceMs: 4_000,
@@ -33,10 +25,6 @@ interface TimedState {
   observedAtMs: number;
 }
 
-interface HealthSample {
-  observedAtMs: number;
-  hpPct: number;
-}
 interface PendingDisappearance {
   hero: VisibleMinimapHero;
   startedAtMs: number;
@@ -112,7 +100,6 @@ export class EventDetector {
   readonly #seenSourceEvents = new Map<string, number>();
   readonly #pendingDisappearances = new Map<string, PendingDisappearance>();
   readonly #enemyLanes = new Map<string, EnemyLaneRecord>();
-  #healthSamples: HealthSample[] = [];
   #previous: TimedState | undefined;
 
   constructor(options: Partial<EventDetectorOptions> = {}) {
@@ -125,7 +112,6 @@ export class EventDetector {
       throw new RangeError(`State version must increase: ${state.version} <= ${previous.state.version}`);
     }
 
-    if (!state.draft) this.#rememberHealth(state, observedAtMs);
     if (!previous) {
       this.#rememberSourceEvents(state);
       if (!state.draft) this.#rememberEnemyLanes(state);
@@ -156,12 +142,11 @@ export class EventDetector {
     if (!previous.state.draft && !state.draft) {
       this.#detectLifeTransitions(previous.state, state, emit);
       this.#detectEnemyDeaths(previous.state, state, emit);
-      this.#detectStatusTransitions(previous.state, state, emit);
-      this.#detectHealthTransitions(previous.state, state, emit);
       this.#detectVisibilityTransitions(previous.state, state, observedAtMs, emit);
       this.#detectEnemyLaneChanges(state, observedAtMs, emit);
       this.#detectItemTransitions(previous.state, state, emit);
       this.#detectAbilityTransitions(previous.state, state, emit);
+      this.#detectObjectiveTransitions(previous.state, state, emit);
     }
     this.#detectGameStateTransition(previous.state, state, emit);
     this.#detectSourceEvents(state, emit);
@@ -172,18 +157,12 @@ export class EventDetector {
 
   reset(): void {
     this.#previous = undefined;
-    this.#healthSamples = [];
     this.#lastEmittedAt.clear();
     this.#seenSourceEvents.clear();
     this.#pendingDisappearances.clear();
     this.#enemyLanes.clear();
   }
 
-  #rememberHealth(state: SemanticGameState, observedAtMs: number): void {
-    this.#healthSamples.push({ observedAtMs, hpPct: state.me.hpPct });
-    const oldestAllowed = observedAtMs - this.#options.hpSpikeWindowMs;
-    this.#healthSamples = this.#healthSamples.filter((sample) => sample.observedAtMs >= oldestAllowed);
-  }
 
   #rememberSourceEvents(state: SemanticGameState): void {
     for (const event of state.sourceEvents) {
@@ -227,47 +206,7 @@ export class EventDetector {
       });
     }
   }
-  #detectStatusTransitions(previous: SemanticGameState, current: SemanticGameState, emit: (input: EventInput) => void): void {
-    if (!previous.me.alive || !current.me.alive) return;
-    const previousStatuses = new Set(previous.me.statuses);
-    const currentStatuses = new Set(current.me.statuses);
-    for (const status of currentStatuses) {
-      if (!previousStatuses.has(status)) {
-        emit({ kind: "STATUS_APPLIED", priority: "P0", summary: `Player became ${status}`, facts: { status } });
-      }
-    }
-    for (const status of previousStatuses) {
-      if (!currentStatuses.has(status)) {
-        emit({ kind: "STATUS_CLEARED", priority: "P1", summary: `Player is no longer ${status}`, facts: { status } });
-      }
-    }
-  }
 
-  #detectHealthTransitions(previous: SemanticGameState, current: SemanticGameState, emit: (input: EventInput) => void): void {
-    if (current.me.alive) {
-      const recentMaximum = Math.max(...this.#healthSamples.map((sample) => sample.hpPct));
-      const dropPct = recentMaximum - current.me.hpPct;
-      if (dropPct >= this.#options.hpSpikeThresholdPct) {
-        emit({
-          kind: "PLAYER_HP_SPIKE_DOWN",
-          priority: "P0",
-          summary: `Player lost ${Math.round(dropPct)}% health rapidly`,
-          facts: { fromHpPct: Math.round(recentMaximum), toHpPct: Math.round(current.me.hpPct), windowMs: this.#options.hpSpikeWindowMs },
-          cooldownKey: "player-hp-spike",
-          cooldownMs: this.#options.hpSpikeCooldownMs,
-        });
-      }
-    }
-
-    if (previous.me.hpPct > this.#options.lowHealthThresholdPct && current.me.hpPct <= this.#options.lowHealthThresholdPct && current.me.alive) {
-      emit({
-        kind: "PLAYER_LOW_HEALTH",
-        priority: "P0",
-        summary: `Player health fell to ${Math.round(current.me.hpPct)}%`,
-        facts: { hpPct: Math.round(current.me.hpPct) },
-      });
-    }
-  }
 
   #detectVisibilityTransitions(
     previous: SemanticGameState,
@@ -444,6 +383,55 @@ export class EventDetector {
         priority: "P1",
         summary: `Your team is on the clock to ${action}`,
         facts: { action, remainingSeconds: current.draft.remainingSeconds ?? null },
+      });
+    }
+  }
+
+  #detectObjectiveTransitions(
+    previous: SemanticGameState,
+    current: SemanticGameState,
+    emit: (input: EventInput) => void,
+  ): void {
+    const previousTowers = [
+      ...(previous.structures?.alliedTowers ?? []),
+      ...(previous.structures?.enemyTowers ?? []),
+    ];
+    const towerKey = (tower: NonNullable<SemanticGameState["structures"]>["alliedTowers"][number]): string =>
+      `${tower.name}:${tower.position.x}:${tower.position.y}`;
+    const currentTowerKeys = new Set([
+      ...(current.structures?.alliedTowers ?? []),
+      ...(current.structures?.enemyTowers ?? []),
+    ].map(towerKey));
+    if (previousTowers.length > currentTowerKeys.size) {
+      for (const tower of previousTowers) {
+        if (currentTowerKeys.has(towerKey(tower))) continue;
+        const relation = tower.team === current.me.team ? "allied" : "enemy";
+        emit({
+          kind: "STRUCTURE_FELL",
+          priority: "P1",
+          summary: `${relation} ${tower.lane ?? "unknown-lane"} tower fell`,
+          facts: { name: tower.name, team: tower.team, relation, lane: tower.lane ?? null },
+        });
+      }
+    }
+
+    const previousRoshan = previous.objectives?.roshan;
+    const currentRoshan = current.objectives?.roshan;
+    const aliveChanged = previousRoshan?.alive !== undefined
+      && currentRoshan?.alive !== undefined
+      && previousRoshan.alive !== currentRoshan.alive;
+    const stateChanged = previousRoshan?.state !== undefined
+      && currentRoshan?.state !== undefined
+      && previousRoshan.state !== currentRoshan.state;
+    if (aliveChanged || stateChanged) {
+      emit({
+        kind: "ROSHAN_STATE_CHANGED",
+        priority: "P1",
+        summary: `Roshan state changed to ${currentRoshan?.alive === true ? "alive" : currentRoshan?.alive === false ? "dead" : currentRoshan?.state ?? "unknown"}`,
+        facts: {
+          alive: currentRoshan?.alive ?? null,
+          state: currentRoshan?.state ?? null,
+        },
       });
     }
   }

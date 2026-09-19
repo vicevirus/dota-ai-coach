@@ -13,35 +13,24 @@
         <div class="headline">
           <div>
             <p class="eyebrow">CONTROL PLANE / AI</p>
-            <h1>Connect your coach</h1>
-            <p class="lede">Choose the model that reads the draft and makes live decisions. Credentials stay encrypted on this PC.</p>
+            <h1>Connect OpenRouter</h1>
+            <p class="lede">TypeSafe JEV turns Dota GSI telemetry into fast typed decisions. No chat model, screenshot capture, or agent login.</p>
           </div>
-          <div class="status-chip"><i></i><span>LOCAL SETUP</span></div>
+          <div class="status-chip"><i></i><span>JEV 1.13</span></div>
         </div>
       </header>
 
       <form id="settings-form" class="settings" novalidate>
         <section class="field-block">
-          <div class="field-heading"><span class="step">01</span><div><label for="provider">AI provider</label><p>Use your existing OMP login or connect an API directly.</p></div></div>
-          <div class="select-wrap"><select id="provider" name="provider"></select></div>
-          <p id="provider-note" class="field-note"></p>
+          <div class="field-heading"><span class="step">01</span><div><label>Decision model</label><p>Fixed for calibrated, low-latency live coaching.</p></div></div>
+          <div class="model-lock"><strong>TypeSafe JEV 1.13</strong><span>via OpenRouter Decisions API</span></div>
+          <p class="field-note">All independent judgments run together; deterministic code owns safety rules and advice text.</p>
         </section>
 
-        <section class="field-block two-column">
-          <div>
-            <div class="field-heading compact"><span class="step">02</span><div><label for="model">Model</label><p id="model-hint">Provider model ID</p></div></div>
-            <input id="model" name="model" type="text" maxlength="160" autocomplete="off" spellcheck="false" placeholder="Model ID" />
-          </div>
-          <div>
-            <div class="field-heading compact"><span class="step">03</span><div><label for="thinking">Thinking</label><p>Low is fastest for live play.</p></div></div>
-            <div class="select-wrap"><select id="thinking" name="thinking"></select></div>
-          </div>
-        </section>
-
-        <section id="key-section" class="field-block">
-          <div class="field-heading"><span class="step">04</span><div><label for="api-key">API key</label><p id="key-hint">Stored with Windows credential encryption.</p></div></div>
+        <section class="field-block">
+          <div class="field-heading"><span class="step">02</span><div><label for="api-key">OpenRouter API key</label><p id="key-hint">Stored with Windows credential encryption.</p></div></div>
           <div class="secret-wrap">
-            <input id="api-key" name="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste API key" />
+            <input id="api-key" name="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste OpenRouter API key" />
             <button id="reveal-key" class="reveal" type="button" aria-label="Show API key">SHOW</button>
           </div>
         </section>
@@ -49,7 +38,7 @@
         <div id="message" class="message" role="status" aria-live="polite" hidden></div>
 
         <footer class="actions">
-          <div class="privacy"><i></i><span>Keys never enter project files or the browser renderer.</span></div>
+          <div class="privacy"><i></i><span>Keys saved here are encrypted with Windows credentials.</span></div>
           <button id="save" class="primary" type="submit"><span>SAVE &amp; START COACH</span><b>→</b></button>
         </footer>
       </form>

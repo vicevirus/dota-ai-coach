@@ -13,10 +13,6 @@ export type GameEventKind =
   | "DRAFT_TURN_STARTED"
   | "PLAYER_DIED"
   | "PLAYER_RESPAWNED"
-  | "STATUS_APPLIED"
-  | "STATUS_CLEARED"
-  | "PLAYER_HP_SPIKE_DOWN"
-  | "PLAYER_LOW_HEALTH"
   | "ENEMY_BECAME_VISIBLE"
   | "ENEMY_DISAPPEARED"
   | "ENEMY_DIED"
@@ -25,6 +21,8 @@ export type GameEventKind =
   | "IMPORTANT_ITEM_USED"
   | "ULTIMATE_USED"
   | "GAME_STATE_CHANGED"
+  | "STRUCTURE_FELL"
+  | "ROSHAN_STATE_CHANGED"
   | "SOURCE_GAME_EVENT";
 
 export type EventFact = string | number | boolean | null;

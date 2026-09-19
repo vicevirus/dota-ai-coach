@@ -13,7 +13,6 @@ interface CoachStatus {
   localTeam?: number;
   draftAvailable: boolean;
   draft?: SemanticDraftState;
-  draftSource?: "gsi" | "vision";
   model?: string;
   latestDecision?: PublishedCoachDecision;
   lastError?: string;
@@ -24,14 +23,8 @@ interface CoachStatus {
   };
 }
 
-interface TextDeltaEvent {
-  requestId: string;
-  delta: string;
-}
-
-interface PlanInvalidatedEvent {
-  reason: string;
-}
+interface TextDeltaEvent { requestId: string; delta: string }
+interface PlanInvalidatedEvent { reason: string }
 
 const coachUrl = "http://127.0.0.1:3456";
 const overlay = requiredElement<HTMLElement>("overlay");
@@ -44,8 +37,9 @@ const priority = requiredElement<HTMLElement>("priority");
 const horizon = requiredElement<HTMLElement>("horizon");
 const timelineFill = requiredElement<HTMLElement>("timeline-fill");
 const thinking = requiredElement<HTMLElement>("thinking");
-const threatDetail = requiredElement<HTMLElement>("detail-threat");
-const opportunityDetail = requiredElement<HTMLElement>("detail-opportunity");
+const reasonDetail = requiredElement<HTMLElement>("detail-reason");
+const cancelDetail = requiredElement<HTMLElement>("detail-cancel");
+const mapDetail = requiredElement<HTMLElement>("detail-map");
 const itemDetail = requiredElement<HTMLElement>("detail-item");
 
 let source: EventSource | undefined;
@@ -67,7 +61,19 @@ function setOnline(nextOnline: boolean): void {
   online = nextOnline;
   connection.classList.toggle("is-online", online);
   connection.querySelector("b")!.textContent = online ? "LINKED" : "OFFLINE";
-  if (!online && !latestDecision) showWaiting("Coach service offline", "Run npm run app to reconnect.");
+  if (!online && !latestDecision) showWaiting("Coach service offline", "Restart Dota AI Coach to reconnect.");
+}
+
+function setDetail(element: HTMLElement, value: string | undefined): void {
+  element.hidden = !value;
+  element.querySelector("span")!.textContent = value ?? "";
+}
+
+function clearDetails(): void {
+  setDetail(reasonDetail, undefined);
+  setDetail(cancelDetail, undefined);
+  setDetail(mapDetail, undefined);
+  setDetail(itemDetail, undefined);
 }
 
 function showWaiting(title: string, detail: string): void {
@@ -81,38 +87,32 @@ function showWaiting(title: string, detail: string): void {
   horizon.textContent = "—";
   timelineFill.style.width = "0%";
   thinking.hidden = true;
-  setDetail(threatDetail, undefined);
-  setDetail(opportunityDetail, undefined);
-  setDetail(itemDetail, undefined);
+  clearDetails();
 }
 
 function showReassessment(reason: string, active: boolean): void {
-  showWaiting("Game state updated", reason);
+  showWaiting("Map changed — reassessing", reason);
   mode.textContent = active ? "ANALYZING" : "REASSESSING";
   thinking.hidden = !active;
 }
 
 function draftSupportingLine(): string {
-  if (!latestDraft) return "Waiting for visible picks and bans.";
+  if (!latestDraft) return "WAITING FOR VISIBLE PICKS AND BANS";
   const enemies = latestDraft.picks.filter((entry) => entry.team !== localTeam).map((entry) => entry.hero);
   const allies = latestDraft.picks.filter((entry) => entry.team === localTeam).map((entry) => entry.hero);
-  const bans = latestDraft.bans.map((entry) => entry.hero);
   const parts: string[] = [];
-  if (enemies.length > 0) parts.push(`VS ${enemies.join(", ")}`);
-  if (allies.length > 0) parts.push(`WITH ${allies.join(", ")}`);
-  if (bans.length > 0) parts.push(`BANNED ${bans.join(", ")}`);
-  return parts.join("  •  ") || "Waiting for the first draft action.";
+  if (enemies.length) parts.push(`VS ${enemies.join(", ")}`);
+  if (allies.length) parts.push(`WITH ${allies.join(", ")}`);
+  return parts.join("  •  ") || "WAITING FOR FIRST DRAFT ACTION";
 }
 
 function decisionMode(decision: PublishedCoachDecision): string {
-  if (decision.phase === "draft") {
-    return latestDraft?.activeTeam === localTeam && latestDraft?.isPick === false ? "HERO BAN" : "HERO PICK";
-  }
+  if (decision.phase === "draft") return latestDraft?.isPick === false ? "HERO BAN" : "HERO PICK";
   switch (decision.decision.decision) {
-    case "FIGHT": return "FIGHT NOW";
-    case "WARNING": return "WARNING";
-    case "OBJECTIVE": return "OBJECTIVE";
-    case "NO_CHANGE": return "HOLD PLAN";
+    case "FIGHT": return "JOIN WINDOW";
+    case "WARNING": return "MAP WARNING";
+    case "OBJECTIVE": return "CONVERT";
+    case "NO_CHANGE": return "PLAN HOLDS";
     default: return "NEXT MOVE";
   }
 }
@@ -121,23 +121,24 @@ function displayAction(value: string): string {
   return value.replaceAll("_", " ").replace(/\s+/g, " ").trim();
 }
 
-function setDetail(element: HTMLElement, value: string | undefined): void {
-  element.hidden = !value;
-  element.querySelector("span")!.textContent = value ?? "";
+function laneMapSummary(decision: PublishedCoachDecision): string | undefined {
+  const lanePlan = decision.decision.lanePlan;
+  if (!lanePlan) return undefined;
+  const counts = (["top", "mid", "bottom"] as const).map((lane) => {
+    const allies = lanePlan.team.filter((entry) => entry.lane === lane).length;
+    const visible = lanePlan.opponents.filter((entry) => entry.lane === lane && entry.visibility === "visible").length;
+    const missing = lanePlan.opponents.filter((entry) => entry.lane === lane && entry.visibility === "missing").length;
+    return `${lane.toUpperCase()} ${allies}A/${visible}E${missing ? `/${missing}?` : ""}`;
+  });
+  return counts.join("  ·  ");
 }
 
 function renderDetails(decision: PublishedCoachDecision): void {
-  const { threat, opportunity, itemPlan } = decision.decision;
-  const deathReview = decision.combatReadiness?.deathReview;
-  setDetail(threatDetail, threat ? `${threat.hero}: ${threat.danger}` : undefined);
-  opportunityDetail.querySelector("b")!.textContent = deathReview ? "DEATH" : "WINDOW";
-  setDetail(
-    opportunityDetail,
-    deathReview
-      ? `${deathReview.cause} Next: ${deathReview.adjustment}`
-      : opportunity ? `${opportunity.hero}: ${opportunity.condition}` : undefined,
-  );
-  setDetail(itemDetail, itemPlan ? `${itemPlan.nextItem}: ${itemPlan.reason}` : undefined);
+  const plan = decision.decision;
+  setDetail(reasonDetail, plan.reason);
+  setDetail(cancelDetail, plan.cancelWhen.length ? plan.cancelWhen.join("  •  ") : undefined);
+  setDetail(mapDetail, laneMapSummary(decision));
+  setDetail(itemDetail, plan.itemPlan ? `${plan.itemPlan.nextItem} — ${plan.itemPlan.timing}` : undefined);
 }
 
 function renderStrategicDecision(decision: PublishedCoachDecision): void {
@@ -146,7 +147,15 @@ function renderStrategicDecision(decision: PublishedCoachDecision): void {
   overlay.classList.remove("is-connecting", "is-waiting", "is-stale");
   overlay.dataset.urgency = decision.decision.urgency;
   advice.textContent = decision.decision.speak || displayAction(decision.decision.action);
-  action.textContent = decision.phase === "draft" ? draftSupportingLine() : displayAction(decision.decision.action);
+  if (decision.phase === "draft") {
+    action.textContent = draftSupportingLine();
+  } else {
+    const job = decision.decision.macroJob?.label.replaceAll("_", " ").toUpperCase();
+    const lane = decision.decision.lanePlan;
+    action.textContent = [job, lane ? `${lane.currentLane} → ${lane.recommendedLane}`.toUpperCase() : undefined]
+      .filter(Boolean)
+      .join("  •  ") || "EVIDENCE-BACKED MACRO PLAN";
+  }
   mode.textContent = decisionMode(decision);
   priority.querySelector("span")!.textContent = decision.trigger.priority;
   thinking.hidden = true;
@@ -159,7 +168,6 @@ function renderDecision(decision: PublishedCoachDecision): void {
   decisionReceivedAt = Date.now();
   renderStrategicDecision(decision);
 }
-
 
 function updateHorizon(): void {
   if (!latestDecision || decisionReceivedAt === 0) return;
@@ -190,7 +198,7 @@ function applyStatus(status: CoachStatus): void {
   if (inHeroSelection && !status.draftAvailable) {
     latestDecision = undefined;
     decisionReceivedAt = 0;
-    showWaiting("Reading the draft screen", "A recommendation appears after visible picks or bans change.");
+    showWaiting("Reading the draft", "A recommendation appears when a visible pick or ban changes.");
     mode.textContent = "DRAFT VISION";
     hero.textContent = "HERO SELECT";
     return;
@@ -210,11 +218,12 @@ function applyStatus(status: CoachStatus): void {
     if (status.reassessmentReason) {
       showReassessment(status.reassessmentReason, Boolean(status.scheduler?.activeRequest || status.scheduler?.pendingRequest));
     } else {
-      showWaiting(status.draft ? "Analyzing available heroes" : "Reading the opening state", status.draft ? draftSupportingLine() : "Live match detected • preparing first call.");
-      if (status.draft) {
-        mode.textContent = "DRAFT";
-        priority.querySelector("span")!.textContent = "PICK";
-      } else if (status.scheduler?.activeRequest || status.scheduler?.pendingRequest) {
+      showWaiting(
+        status.draft ? "Analyzing the draft" : "Watching for a useful macro change",
+        status.draft ? draftSupportingLine() : "Silence means the current map assignment has no proven upgrade.",
+      );
+      if (status.draft) mode.textContent = "DRAFT";
+      else if (status.scheduler?.activeRequest || status.scheduler?.pendingRequest) {
         mode.textContent = "ANALYZING";
         thinking.hidden = false;
       }
@@ -239,11 +248,7 @@ function handleRejected(response: RejectedCoachResponse): void {
 
 function parseEvent<T>(event: Event): T | undefined {
   if (!(event instanceof MessageEvent) || typeof event.data !== "string") return undefined;
-  try {
-    return JSON.parse(event.data) as T;
-  } catch {
-    return undefined;
-  }
+  try { return JSON.parse(event.data) as T; } catch { return undefined; }
 }
 
 function connect(): void {
@@ -269,11 +274,10 @@ function connect(): void {
   });
   source.addEventListener("plan_invalidated", (event) => {
     const notice = parseEvent<PlanInvalidatedEvent>(event);
-    if (notice) {
-      latestDecision = undefined;
-      decisionReceivedAt = 0;
-      showReassessment(notice.reason, true);
-    }
+    if (!notice) return;
+    latestDecision = undefined;
+    decisionReceivedAt = 0;
+    showReassessment(notice.reason, true);
   });
 }
 
@@ -291,59 +295,43 @@ function installDemo(): boolean {
   const demo = new URLSearchParams(location.search).get("demo");
   if (!demo) return false;
   setOnline(true);
-  const isBan = demo === "ban";
-  const isDraft = demo === "draft" || isBan;
   localTeam = 2;
-  latestDraft = isDraft ? {
-    activeTeam: 2,
-    isPick: !isBan,
-    remainingSeconds: 18,
-    picks: [
-      { type: "pick", team: 2, order: 0, hero: "crystal maiden" },
-      { type: "pick", team: 3, order: 0, hero: "axe" },
-      { type: "pick", team: 3, order: 1, hero: "puck" },
-    ],
-    bans: [
-      { type: "ban", team: 2, order: 0, hero: "lina" },
-      { type: "ban", team: 3, order: 0, hero: "slark" },
-    ],
-  } : undefined;
-  hero.textContent = isDraft ? `YOUR ${isBan ? "BAN" : "PICK"} · 18s` : demo === "death" ? "SLARK · DEAD" : "MEEPO · 18:43";
-  const urgency = demo === "critical" ? "critical" : demo === "warning" || demo === "death" || isDraft ? "high" : "normal";
-  const decision = demo === "critical" ? "FIGHT" : demo === "warning" || demo === "death" ? "WARNING" : "OBJECTIVE";
-  const noDetails = isDraft || demo === "null";
-  const partialDetails = demo === "partial";
+  hero.textContent = "SLARK · 24:18";
   const demoDecision: PublishedCoachDecision = {
     requestId: `demo:${demo}`,
     matchId: "demo",
     stateVersion: 4823,
-    phase: isDraft ? "draft" : "live",
-    trigger: { priority: "P1", reason: isDraft ? "Draft recommendation" : "Visual fixture", stateVersion: 4823, events: [] },
+    phase: "live",
+    trigger: { priority: "P1", reason: "Cross-map enemy commitment", stateVersion: 4823, events: [] },
     decision: {
-      decision,
-      action: isDraft ? isBan ? "ban_oracle" : "pick_abaddon" : demo === "critical" ? "spread_clones_wait_echo" : demo === "warning" ? "farm_triangle_then_mid" : demo === "death" ? "wait_respawn_then_farm_with_escape_ready" : "take_roshan_now",
-      speak: isDraft ? isBan ? "Ban Oracle to protect your initiation." : "Pick Abaddon. Dispel their control." : demo === "critical" ? "Spread. Dig low clone. Back." : demo === "warning" ? "Stay triangle. Earthshaker missing." : demo === "death" ? "Respawn, then keep Pounce ready before committing." : "Take Roshan before they respawn.",
-      horizonSeconds: isDraft ? 18 : 12,
-      urgency,
-      threat: noDetails ? null : { hero: "Largo", danger: "Catchy Lick can pull and dispel a separated clone" },
-      opportunity: noDetails || partialDetails ? null : { hero: "Largo", confidence: "conditional", condition: "alone after Frogstomp is committed" },
-      itemPlan: noDetails ? null : { nextItem: "Black King Bar", reason: "prevents follow-up control after the pull" },
-    },
-    combatReadiness: demo === "death" ? {
-      powerState: "trough",
-      fightReadiness: "not_ready",
-      confidence: "high",
-      reasons: ["Slark is dead", "Shadow Dance and Pounce were unavailable"],
-      risks: ["Multiple enemies were nearby"],
-      engageOnlyIf: "Pounce or Shadow Dance is available as an exit",
-      targetPriority: null,
-      deathReview: {
-        confidence: "possible",
-        cause: "Possible overcommit into multiple enemies while escape tools were unavailable.",
-        evidence: ["Three enemies were visible nearby", "Shadow Dance and Pounce were on cooldown"],
-        adjustment: "Keep Pounce or Shadow Dance ready before staying in melee range.",
+      decision: demo === "warning" ? "WARNING" : "OBJECTIVE",
+      action: "Push bottom into the tier-two tower instead of joining top.",
+      speak: "Trade bottom pressure; three enemies are showing top.",
+      reason: "Axe, Puck, and Dazzle are visible top while bottom has no defender.",
+      cancelWhen: ["Axe disappears", "an enemy arrives bottom", "the creep wave is lost"],
+      horizonSeconds: 42,
+      urgency: demo === "warning" ? "high" : "normal",
+      threat: { hero: "Spirit Breaker", danger: "Missing from mid; live destination is unknown." },
+      opportunity: null,
+      itemPlan: { nextItem: "Black King Bar", reason: "Allows the next committed fight into layered control.", timing: "Finish before the next grouped objective fight." },
+      macroJob: { label: "farming_core", rationale: "Patch Carry role with the highest farm priority.", farmPriority: "high" },
+      lanePlan: {
+        currentLane: "bottom",
+        recommendedLane: "bottom",
+        position: { x: 2_200, y: -5_800 },
+        reason: "Three enemies are visible top and bottom remains pressureable.",
+        team: [
+          { hero: "slark", lane: "bottom", position: { x: 2_200, y: -5_800 } },
+          { hero: "axe", lane: "top", position: { x: -4_200, y: 5_400 } },
+          { hero: "crystal maiden", lane: "top", position: { x: -3_700, y: 5_000 } },
+        ],
+        opponents: [
+          { hero: "puck", lane: "top", visibility: "visible", position: { x: -3_200, y: 5_300 } },
+          { hero: "dazzle", lane: "top", visibility: "visible", position: { x: -3_500, y: 5_700 } },
+          { hero: "spirit breaker", lane: "mid", visibility: "missing", position: { x: 200, y: 100 } },
+        ],
       },
-    } : undefined,
+    },
     model: "visual/demo",
     startedAtMs: 0,
     completedAtMs: 0,
@@ -358,6 +346,4 @@ if (!installDemo()) {
   setInterval(() => void refreshStatus(), 2_500);
 }
 setInterval(updateHorizon, 200);
-window.addEventListener("beforeunload", () => {
-  source?.close();
-});
+window.addEventListener("beforeunload", () => source?.close());

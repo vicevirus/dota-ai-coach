@@ -10,3 +10,7 @@ dist-desktop/
 dist-overlay/
 dist-setup/
 *.log
+data/automated-gsi/
+data/macro-overlay-preview.png
+dist-server/
+release/

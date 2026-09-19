@@ -4,6 +4,7 @@ import type {
   SemanticGameState,
   VisibleMinimapHero,
 } from "./normalize.ts";
+import { locateStrategicRegion } from "./spatial.ts";
 
 interface EnemyRecord extends KnownEnemyHero {
   lastSeenObservedAtMs?: number;
@@ -89,6 +90,18 @@ function distance(left: { x: number; y: number }, right: { x: number; y: number 
   return Math.hypot(left.x - right.x, left.y - right.y);
 }
 
+function movementDirection(
+  previous: { x: number; y: number } | undefined,
+  current: { x: number; y: number } | undefined,
+): KnownEnemyHero["movementDirection"] {
+  if (!previous || !current) return "unknown";
+  const deltaX = current.x - previous.x;
+  const deltaY = current.y - previous.y;
+  if (Math.hypot(deltaX, deltaY) < 250) return "stationary";
+  if (Math.abs(deltaX) >= Math.abs(deltaY)) return deltaX > 0 ? "east" : "west";
+  return deltaY > 0 ? "north" : "south";
+}
+
 export class EnemyTracker {
   readonly #records = new Map<string, EnemyRecord>();
   readonly #seenCombatEvents = new Set<string>();
@@ -120,7 +133,9 @@ export class EnemyTracker {
       const key = identityKey(identity);
       if (!key) continue;
       const existing = this.#records.get(key);
-      const position = hero.x !== undefined && hero.y !== undefined ? { x: hero.x, y: hero.y } : existing?.lastPosition;
+      const priorPosition = existing?.lastPosition;
+      const position = hero.x !== undefined && hero.y !== undefined ? { x: hero.x, y: hero.y } : priorPosition;
+      const isNewFrame = existing?.lastSeenObservedAtMs !== observedAtMs;
       const remainsDead = existing?.lifeState === "dead"
         && existing.confirmedDeadUntilClockTime !== undefined
         && state.map.clockTime !== undefined
@@ -141,6 +156,9 @@ export class EnemyTracker {
         lastSeenClockTime: remainsDead ? existing?.lastSeenClockTime : state.map.clockTime ?? existing?.lastSeenClockTime,
         lastSeenObservedAtMs: remainsDead ? existing?.lastSeenObservedAtMs : observedAtMs,
         lastPosition: position,
+        previousPosition: isNewFrame ? priorPosition : existing?.previousPosition,
+        movementDirection: isNewFrame ? movementDirection(priorPosition, position) : existing?.movementDirection,
+        lastRegion: locateStrategicRegion(position),
         ...(lane ? { lastLane: lane } : {}),
       };
       if (!remainsDead) delete nextRecord.confirmedDeadUntilClockTime;
@@ -184,9 +202,10 @@ export class EnemyTracker {
     }
 
     const knownEnemies = [...this.#records.values()]
-      .map(({ lastSeenObservedAtMs: _lastSeenObservedAtMs, deathObservedAtMs: _deathObservedAtMs, lastPosition, ...record }) => ({
+      .map(({ lastSeenObservedAtMs: _lastSeenObservedAtMs, deathObservedAtMs: _deathObservedAtMs, lastPosition, previousPosition, ...record }) => ({
         ...record,
         ...(lastPosition ? { lastPosition: { ...lastPosition } } : {}),
+        ...(previousPosition ? { previousPosition: { ...previousPosition } } : {}),
       }))
       .sort((left, right) => left.name.localeCompare(right.name));
     const deadKeys = new Set(knownEnemies.filter((enemy) => enemy.lifeState === "dead").map((enemy) => identityKey(enemy.internalName)));

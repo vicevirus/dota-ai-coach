@@ -33,7 +33,7 @@ body::before {
   mask-image: linear-gradient(to bottom, black, transparent 78%);
 }
 
-button, input, select { font: inherit; }
+button, input { font: inherit; }
 .shell { width: min(100%, 780px); margin: 0 auto; padding: 34px 42px 38px; }
 .brand { display: flex; align-items: center; gap: 11px; color: #c6fff3; font-size: 10px; font-weight: 750; letter-spacing: .22em; }
 .brand-mark { position: relative; display: grid; width: 20px; height: 20px; place-items: center; border: 1px solid rgba(var(--mint-rgb), .72); transform: rotate(45deg); }
@@ -51,25 +51,21 @@ h1 { margin: 0; font-size: 37px; font-weight: 650; letter-spacing: -.045em; line
 .settings { margin-top: 30px; border: 1px solid var(--line); background: rgba(9, 19, 20, .85); box-shadow: 0 24px 70px rgba(0,0,0,.26); }
 .field-block { padding: 20px 22px; border-bottom: 1px solid var(--line); }
 .field-heading { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 13px; }
-.field-heading.compact { min-height: 43px; }
 .field-heading label { display: block; margin-top: -1px; color: #eaf4f2; font-size: 12px; font-weight: 650; letter-spacing: .02em; }
 .field-heading p { margin: 3px 0 0; color: #748985; font-size: 10px; line-height: 1.35; }
 .step { display: grid; flex: 0 0 26px; height: 26px; place-items: center; color: var(--mint); border: 1px solid rgba(var(--mint-rgb), .24); background: rgba(var(--mint-rgb), .04); font: 700 8px/1 "Segoe UI Variable", sans-serif; letter-spacing: .08em; }
-.two-column { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(170px, .75fr); gap: 17px; }
 
-input, select { width: 100%; height: 44px; color: #e8f2f0; border: 1px solid rgba(162, 204, 197, .18); border-radius: 0; outline: none; background: #091314; transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease; }
-input { padding: 0 13px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
-select { appearance: none; padding: 0 40px 0 13px; cursor: pointer; font-size: 12px; }
-input:focus, select:focus { border-color: rgba(var(--mint-rgb), .66); background: #0b1718; box-shadow: 0 0 0 3px rgba(var(--mint-rgb), .07); }
+input { width: 100%; height: 44px; padding: 0 13px; color: #e8f2f0; border: 1px solid rgba(162, 204, 197, .18); border-radius: 0; outline: none; background: #091314; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease; }
+input:focus { border-color: rgba(var(--mint-rgb), .66); background: #0b1718; box-shadow: 0 0 0 3px rgba(var(--mint-rgb), .07); }
 input::placeholder { color: #526461; }
-.select-wrap { position: relative; }
-.select-wrap::after { content: "⌄"; position: absolute; top: 10px; right: 14px; color: var(--mint); pointer-events: none; font-size: 17px; }
 .field-note { margin: 10px 0 0 38px; color: #748985; font-size: 10px; line-height: 1.45; }
+.model-lock { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 48px; padding: 0 14px; border: 1px solid rgba(var(--mint-rgb), .26); background: rgba(var(--mint-rgb), .045); }
+.model-lock strong { color: #d9fff7; font-size: 12px; letter-spacing: .02em; }
+.model-lock span { color: #71908a; font-size: 9px; letter-spacing: .08em; text-transform: uppercase; }
 .secret-wrap { position: relative; }
 .secret-wrap input { padding-right: 66px; }
 .reveal { position: absolute; top: 1px; right: 1px; width: 58px; height: 42px; color: #78918c; border: 0; border-left: 1px solid var(--line); background: transparent; cursor: pointer; font-size: 8px; font-weight: 700; letter-spacing: .12em; }
 .reveal:hover { color: var(--mint); background: rgba(var(--mint-rgb), .04); }
-#key-section[hidden] { display: none; }
 
 .message { margin: 18px 22px 0; padding: 12px 14px; color: #ffb6a9; border: 1px solid rgba(255, 103, 82, .28); background: rgba(255, 78, 53, .07); font-size: 11px; line-height: 1.45; }
 .message.is-working { color: #a8d9d0; border-color: rgba(var(--mint-rgb), .2); background: rgba(var(--mint-rgb), .05); }
@@ -86,7 +82,6 @@ input::placeholder { color: #526461; }
   .shell { padding: 26px 24px; }
   .headline { display: block; }
   .status-chip { display: inline-flex; }
-  .two-column { grid-template-columns: 1fr; }
   .actions { align-items: stretch; flex-direction: column; }
   .primary { width: 100%; }
 }

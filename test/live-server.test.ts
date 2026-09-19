@@ -20,6 +20,7 @@ class ImmediateCoachEngine implements CoachInferenceEngine {
         threat: null,
         opportunity: null,
         itemPlan: null,
+        lanePlan: null,
       }),
       usage: {
         inputTokens: 10,
@@ -72,45 +73,6 @@ async function waitForUsage(server: ReturnType<typeof createLiveServer>, count: 
   throw new Error(`Scheduler usage did not reach ${count}`);
 }
 
-test("structured GSI draft blocks draft vision engine creation", async () => {
-  let visionFactoryCalls = 0;
-  const server = createLiveServer({
-    authToken: "test-token",
-    macroIntervalMs: 60_000,
-    coachEngineFactory: async () => new ImmediateCoachEngine(),
-    draftVisionEngineFactory: async () => {
-      visionFactoryCalls++;
-      throw new Error("vision factory must not run");
-    },
-  });
-  try {
-    await server.app.inject({
-      method: "POST",
-      url: "/gsi",
-      payload: {
-        auth: { token: "test-token" },
-        map: { matchid: "77", game_state: "DOTA_GAMERULES_STATE_HERO_SELECTION" },
-        player: { team_name: "radiant" },
-        draft: {
-          activeteam: 2,
-          pick: true,
-          team2: { pick0_class: "npc_dota_hero_meepo" },
-          team3: { pick0_class: "npc_dota_hero_axe" },
-        },
-      },
-    });
-    const response = await server.app.inject({
-      method: "POST",
-      url: "/draft/vision",
-      payload: { imageBase64: "AA==", mimeType: "image/png" },
-    });
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(response.json(), { ok: true, accepted: false, reason: "gsi_draft_available" });
-    assert.equal(visionFactoryCalls, 0);
-  } finally {
-    await server.close();
-  }
-});
 
 test("danger updates neither broadcast tactical alerts nor buy immediate inference", async () => {
   const engine = new ImmediateCoachEngine();

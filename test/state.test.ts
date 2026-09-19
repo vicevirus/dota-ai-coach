@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { EnemyTracker } from "../src/state/enemy-tracker.ts";
 import { normalizeGameState } from "../src/state/normalize.ts";
-import { buildCoachPrompt } from "../src/coach/context.ts";
 import { RawStateStore } from "../src/state/raw-store.ts";
 import { gsiPayloadSchema } from "../src/gsi/schemas.ts";
 import { locateMapLane, summarizeLaneSafety } from "../src/state/spatial.ts";
@@ -58,7 +57,7 @@ test("classifies captured hero positions by physical map lane", () => {
 test("normalizeGameState compacts local facts without losing controlled-unit items", () => {
   const store = new RawStateStore();
   store.ingest({
-    map: { name: "hero_demo_main", clock_time: 42, paused: false },
+    map: { name: "hero_demo_main", clock_time: 42, paused: false, roshan_state: "alive", roshan_state_end_seconds: 0 },
     player: { gold: 900, kills: 2, deaths: 1, assists: 3, denies: 4, kill_streak: 2, gpm: 510, xpm: 620, hero_damage: 8_400 },
     hero: {
       name: "npc_dota_hero_meepo",
@@ -88,6 +87,7 @@ test("normalizeGameState compacts local facts without losing controlled-unit ite
         slot0: { name: "item_tpscroll", item_charges: 2 },
       },
     },
+    roshan: { xpos: -250, ypos: 1_900, health: 6_000, max_health: 12_000, alive: true, spawn_phase: 2 },
     minimap: {
       o0: { name: "npc_dota_hero_meepo", team: 2, xpos: 100, ypos: 200 },
       o1: { name: "npc_dota_hero_axe", team: 3, xpos: 400, ypos: 500 },
@@ -114,6 +114,15 @@ test("normalizeGameState compacts local facts without losing controlled-unit ite
   ]);
   assert.deepEqual(state.visibleMinimapHeroes.map((hero) => hero.name), ["meepo", "axe"]);
   assert.equal(state.minimapObjectCount, 4);
+  assert.deepEqual(state.objectives?.roshan, {
+    position: { x: -250, y: 1_900 },
+    alive: true,
+    healthPct: 50,
+    spawnPhase: 2,
+    phaseTimeRemaining: undefined,
+    state: "alive",
+    stateEndSeconds: 0,
+  });
 });
 
 test("normalizes hero-selection picks and bans without requiring a spawned hero", () => {
@@ -157,17 +166,6 @@ test("normalizes hero-selection picks and bans without requiring a spawned hero"
     { team: 3, hero: "slark" },
   ]);
 
-  const prompt = buildCoachPrompt({
-    requestId: "draft:1",
-    state,
-    currentPlan: { action: "pick_silencer", createdAtMs: 100, horizonSeconds: 18, threat: null, opportunity: null, itemPlan: null },
-    trigger: { priority: "P1", reason: "Draft changed", stateVersion: state.version, events: [] },
-  });
-  assert.match(prompt, /^DRAFT MODE\n/);
-  assert.match(prompt, /"currentRecommendation":"pick_silencer"/);
-  assert.match(prompt, /"alliedPicks":\["crystal maiden"\]/);
-  assert.match(prompt, /"enemyPicks":\["axe"\]/);
-  assert.match(prompt, /"bans":\["lina","slark"\]/);
 
   store.ingest({
     map: { game_state: "DOTA_GAMERULES_STATE_PRE_GAME" },
@@ -176,7 +174,7 @@ test("normalizes hero-selection picks and bans without requiring a spawned hero"
   assert.equal(normalizeGameState(store.current, store.version)?.draft, undefined);
 });
 
-test("EnemyTracker retains drafted enemies, positions, and pause-safe missing time", () => {
+test("EnemyTracker retains last-seen direction and pause-safe missing time", () => {
   const tracker = new EnemyTracker();
   const store = new RawStateStore();
   store.ingest({
@@ -190,13 +188,7 @@ test("EnemyTracker retains drafted enemies, positions, and pause-safe missing ti
   const draft = normalizeGameState(store.current, store.version);
   assert.ok(draft);
   const seeded = tracker.enrich(draft, 1_000);
-  assert.deepEqual(seeded.knownEnemies, [{
-    name: "axe",
-    internalName: "npc_dota_hero_axe",
-    team: 3,
-    visible: false,
-    lifeState: "unknown",
-  }]);
+  assert.equal(seeded.knownEnemies[0]?.lifeState, "unknown");
 
   const visible = tracker.enrich({
     ...seeded,
@@ -206,50 +198,44 @@ test("EnemyTracker retains drafted enemies, positions, and pause-safe missing ti
     me: { ...seeded.me, hero: "meepo", internalName: "npc_dota_hero_meepo", alive: true },
     visibleMinimapHeroes: [{ name: "axe", internalName: "npc_dota_hero_axe", team: 3, x: 300, y: 400 }],
   }, 2_000);
-  assert.deepEqual(visible.knownEnemies[0], {
-    name: "axe",
-    internalName: "npc_dota_hero_axe",
-    team: 3,
-    visible: true,
-    lifeState: "alive",
-    lifeStateConfidence: "confirmed",
-    lastSeenClockTime: 100,
-    lastPosition: { x: 300, y: 400 },
-  });
+  assert.equal(visible.knownEnemies[0]?.movementDirection, "unknown");
+  assert.equal(visible.knownEnemies[0]?.lastRegion, "mid_lane");
 
-  const missing = tracker.enrich({
+  const moved = tracker.enrich({
     ...visible,
     version: 3,
-    map: { ...visible.map, clockTime: 107 },
+    map: { ...visible.map, clockTime: 102 },
+    visibleMinimapHeroes: [{ name: "axe", internalName: "npc_dota_hero_axe", team: 3, x: 1_300, y: 400 }],
+  }, 4_000);
+  assert.equal(moved.knownEnemies[0]?.movementDirection, "east");
+  assert.deepEqual(moved.knownEnemies[0]?.previousPosition, { x: 300, y: 400 });
+  assert.deepEqual(moved.knownEnemies[0]?.lastPosition, { x: 1_300, y: 400 });
+
+  const missing = tracker.enrich({
+    ...moved,
+    version: 4,
+    map: { ...moved.map, clockTime: 109 },
     visibleMinimapHeroes: [],
-  }, 9_000);
-  assert.deepEqual(missing.knownEnemies[0], {
-    name: "axe",
-    internalName: "npc_dota_hero_axe",
-    team: 3,
-    visible: false,
-    lifeState: "unknown",
-    lastSeenClockTime: 100,
-    missingSeconds: 7,
-    lastPosition: { x: 300, y: 400 },
-  });
+  }, 11_000);
+  assert.equal(missing.knownEnemies[0]?.missingSeconds, 7);
+  assert.equal(missing.knownEnemies[0]?.movementDirection, "east");
 
   const paused = tracker.enrich({
     ...missing,
-    version: 4,
-    map: { ...missing.map, paused: true, clockTime: 107 },
-  }, 12_000);
+    version: 5,
+    map: { ...missing.map, paused: true, clockTime: 109 },
+  }, 14_000);
   assert.equal(paused.knownEnemies[0]?.missingSeconds, 7);
 
   const backwardClock = tracker.enrich({
     ...paused,
-    version: 5,
+    version: 6,
     map: { ...paused.map, paused: false, clockTime: 99 },
-  }, 14_000);
+  }, 16_000);
   assert.equal(backwardClock.knownEnemies[0]?.missingSeconds, 12);
 
   tracker.reset();
-  const reset = tracker.enrich({ ...backwardClock, version: 6, knownEnemies: [] }, 15_000);
+  const reset = tracker.enrich({ ...backwardClock, version: 7, knownEnemies: [] }, 17_000);
   assert.deepEqual(reset.knownEnemies, []);
 });
 

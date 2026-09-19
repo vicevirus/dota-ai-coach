@@ -1,12 +1,10 @@
 import {
   app,
   BrowserWindow,
-  desktopCapturer,
   ipcMain,
   safeStorage,
   screen,
   shell,
-  type NativeImage,
   type Rectangle,
 } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -14,8 +12,6 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  AI_PROVIDER_OPTIONS,
-  THINKING_LEVELS,
   coachEnvironment,
   parseStoredAiSettings,
   publicAiSettings,
@@ -25,7 +21,7 @@ import {
 } from "./ai-settings.ts";
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
-const projectDirectory = resolve(moduleDirectory, "..");
+const projectDirectory = app.isPackaged ? process.resourcesPath : resolve(moduleDirectory, "..");
 const overlayWidth = 720;
 const overlayHeight = 330;
 const edgeMargin = 36;
@@ -33,16 +29,10 @@ const interactive = process.env.OVERLAY_INTERACTIVE === "1";
 const developmentUrl = process.env.OVERLAY_DEV_URL;
 const setupOnly = process.argv.includes("--setup");
 const coachHealthUrl = "http://127.0.0.1:3456/health";
-const coachStatusUrl = "http://127.0.0.1:3456/status";
-const draftVisionUrl = "http://127.0.0.1:3456/draft/vision";
 let overlayWindow: BrowserWindow | undefined;
 let setupWindow: BrowserWindow | undefined;
 let ownedCoach: ChildProcess | undefined;
 let keepAboveTimer: ReturnType<typeof setInterval> | undefined;
-let draftCaptureTimer: ReturnType<typeof setInterval> | undefined;
-let draftCaptureBusy = false;
-let lastDraftSignature: Buffer | undefined;
-let lastDraftCaptureAtMs = 0;
 let startupError: string | undefined;
 
 function settingsPath(): string {
@@ -66,6 +56,23 @@ async function writeSettings(settings: StoredAiSettings): Promise<void> {
   await writeFile(temporary, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   await rename(temporary, target);
 }
+async function readOrImportSettings(): Promise<StoredAiSettings | undefined> {
+  const existing = await readSettings();
+  const environmentKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!environmentKey) return existing;
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error("Windows secure credential encryption is unavailable.");
+  }
+  const settings = storeAiSettings(
+    { apiKey: environmentKey },
+    existing,
+    (value) => safeStorage.encryptString(value),
+  );
+  await writeSettings(settings);
+  delete process.env.OPENROUTER_API_KEY;
+  return settings;
+}
+
 
 function overlayBounds(workArea: Rectangle): Rectangle {
   return {
@@ -88,67 +95,6 @@ function keepOverlayAboveDota(): void {
   if (!overlayWindow.isVisible()) overlayWindow.showInactive();
 }
 
-function draftSignature(image: NativeImage): Buffer {
-  const size = image.getSize();
-  const strip = image.crop({ x: 0, y: 0, width: size.width, height: Math.max(1, Math.round(size.height * 0.24)) });
-  return strip.resize({ width: 64, height: 12, quality: "good" }).toBitmap();
-}
-
-function materiallyChanged(previous: Buffer | undefined, current: Buffer): boolean {
-  if (!previous || previous.length !== current.length) return true;
-  let changedPixels = 0;
-  for (let index = 0; index < current.length; index += 4) {
-    const delta = Math.abs(current[index]! - previous[index]!)
-      + Math.abs(current[index + 1]! - previous[index + 1]!)
-      + Math.abs(current[index + 2]! - previous[index + 2]!);
-    if (delta > 72) changedPixels++;
-  }
-  return changedPixels / (current.length / 4) >= 0.04;
-}
-
-async function captureVisibleDraft(): Promise<void> {
-  if (draftCaptureBusy) return;
-  draftCaptureBusy = true;
-  try {
-    const statusResponse = await fetch(coachStatusUrl, { signal: AbortSignal.timeout(750) });
-    if (!statusResponse.ok) return;
-    const status = await statusResponse.json() as { gsiConnected?: boolean; gameState?: string; draftSource?: "gsi" | "vision" };
-    if (!status.gsiConnected || status.gameState !== "DOTA_GAMERULES_STATE_HERO_SELECTION") {
-      lastDraftSignature = undefined;
-      return;
-    }
-    if (status.draftSource === "gsi") {
-      lastDraftSignature = undefined;
-      return;
-    }
-    if (performance.now() - lastDraftCaptureAtMs < 4_000) return;
-
-    const sources = await desktopCapturer.getSources({
-      types: ["window"],
-      thumbnailSize: { width: 1_600, height: 900 },
-      fetchWindowIcons: false,
-    });
-    const dota = sources.find((source) => source.name.trim().toLowerCase() === "dota 2");
-    if (!dota || dota.thumbnail.isEmpty()) return;
-    const signature = draftSignature(dota.thumbnail);
-    if (!materiallyChanged(lastDraftSignature, signature)) return;
-
-    const imageBase64 = dota.thumbnail.toJPEG(82).toString("base64");
-    const response = await fetch(draftVisionUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ imageBase64, mimeType: "image/jpeg" }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) return;
-    lastDraftSignature = signature;
-    lastDraftCaptureAtMs = performance.now();
-  } catch {
-    // The coach or Dota window can disappear between polls.
-  } finally {
-    draftCaptureBusy = false;
-  }
-}
 
 function createOverlay(): BrowserWindow {
   const window = new BrowserWindow({
@@ -201,10 +147,6 @@ function showOverlay(): void {
     keepAboveTimer = setInterval(keepOverlayAboveDota, 2_000);
     keepAboveTimer.unref?.();
   }
-  if (!draftCaptureTimer) {
-    draftCaptureTimer = setInterval(() => void captureVisibleDraft(), 1_000);
-    draftCaptureTimer.unref?.();
-  }
 }
 
 async function coachIsReady(): Promise<boolean> {
@@ -226,7 +168,7 @@ async function stopOwnedCoach(): Promise<void> {
   ]);
 }
 
-async function startCoach(settings: StoredAiSettings, restart = false): Promise<void> {
+async function startCoach(settings: StoredAiSettings | undefined, restart = false): Promise<void> {
   const replacingOwnedCoach = restart && Boolean(ownedCoach);
   if (restart) await stopOwnedCoach();
   if (await coachIsReady()) {
@@ -234,15 +176,22 @@ async function startCoach(settings: StoredAiSettings, restart = false): Promise<
     return;
   }
   const bunExecutable = process.env.COACH_BUN_EXECUTABLE;
-  if (!bunExecutable) throw new Error("The desktop launcher did not provide the Bun executable.");
-  if (!safeStorage.isEncryptionAvailable() && settings.encryptedApiKey) {
+  if (!app.isPackaged && !bunExecutable) throw new Error("The desktop launcher did not provide the Bun executable.");
+  if (!safeStorage.isEncryptionAvailable() && settings?.encryptedApiKey) {
     throw new Error("Windows secure credential encryption is unavailable.");
   }
 
-  ownedCoach = spawn(bunExecutable, ["run", "src/live-server.ts"], {
+  const executable = app.isPackaged
+    ? resolve(projectDirectory, "dota-ai-coach-server.exe")
+    : bunExecutable!;
+  const args = app.isPackaged ? [] : ["run", "src/live-server.ts"];
+  ownedCoach = spawn(executable, args, {
     cwd: projectDirectory,
-    env: coachEnvironment(settings, (value) => safeStorage.decryptString(value)),
-    stdio: "inherit",
+    env: coachEnvironment(settings, (value) => safeStorage.decryptString(value), {
+      ...process.env,
+      DOTA_KNOWLEDGE_DB: resolve(projectDirectory, "data", "dota-knowledge.sqlite"),
+    }),
+    stdio: app.isPackaged ? "ignore" : "inherit",
     windowsHide: true,
   });
   const deadline = performance.now() + 30_000;
@@ -258,9 +207,9 @@ async function startCoach(settings: StoredAiSettings, restart = false): Promise<
 function createSetupWindow(): BrowserWindow {
   const window = new BrowserWindow({
     width: 780,
-    height: 840,
+    height: 700,
     minWidth: 680,
-    minHeight: 680,
+    minHeight: 560,
     show: false,
     title: "Dota AI Coach — AI Setup",
     backgroundColor: "#071011",
@@ -294,14 +243,12 @@ function showSetup(): void {
 function registerSetupIpc(): void {
   ipcMain.handle("coach-setup:load", async () => ({
     settings: publicAiSettings(await readSettings()),
-    providers: AI_PROVIDER_OPTIONS.map(({ id, label, defaultModel, keyEnv }) => ({ id, label, defaultModel, requiresKey: Boolean(keyEnv) })),
-    thinkingLevels: THINKING_LEVELS,
     startupError,
   }));
   ipcMain.handle("coach-setup:save", async (_event, input: AiSettingsInput) => {
     try {
-      if (!safeStorage.isEncryptionAvailable() && input.provider !== "omp") {
-        throw new Error("Windows secure credential encryption is unavailable; the API key was not saved.");
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error("Windows secure credential encryption is unavailable; the OpenRouter key was not saved.");
       }
       const previous = await readSettings();
       const settings = storeAiSettings(input, previous, (value) => safeStorage.encryptString(value));
@@ -329,8 +276,8 @@ if (!app.requestSingleInstanceLock()) {
     screen.on("display-added", positionOverlay);
     screen.on("display-removed", positionOverlay);
 
-    const settings = await readSettings();
-    if (!settings || setupOnly) {
+    const settings = await readOrImportSettings();
+    if ((!settings && !process.env.OPENROUTER_API_KEY?.trim()) || setupOnly) {
       showSetup();
       return;
     }
@@ -356,7 +303,6 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on("before-quit", () => {
     clearInterval(keepAboveTimer);
-    clearInterval(draftCaptureTimer);
     ownedCoach?.kill();
   });
 

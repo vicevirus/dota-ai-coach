@@ -51,10 +51,10 @@ function parseDecision(raw: string, state: SemanticGameState, combatReadiness?: 
   if (words.length > 16) throw new Error("Spoken response exceeded 16 words");
   if (parsed.decision === "NO_CHANGE" && parsed.speak !== "") throw new Error("NO_CHANGE must have an empty spoken response");
   if (state.draft) {
-    if (parsed.threat || parsed.opportunity || parsed.itemPlan) throw new Error("Draft responses must set live-only fields to null");
+    if (parsed.threat || parsed.opportunity || parsed.itemPlan || parsed.macroJob) throw new Error("Draft responses must set live-only fields to null");
   } else {
-    if (parsed.decision !== "NO_CHANGE" && (parsed.horizonSeconds < 10 || parsed.horizonSeconds > 30)) {
-      throw new Error("Live strategic horizon must be between 10 and 30 seconds");
+    if (parsed.decision !== "NO_CHANGE" && (parsed.horizonSeconds < 20 || parsed.horizonSeconds > 90)) {
+      throw new Error("Live macro horizon must be between 20 and 90 seconds");
     }
     if (parsed.opportunity?.confidence === "strong") {
       throw new Error("Strong opportunity requires current target survivability and nearby-support facts");
@@ -98,6 +98,22 @@ function ownsItem(state: SemanticGameState, itemName: string | undefined): boole
 
 function sameHero(left: string | null | undefined, right: unknown): boolean {
   return typeof right === "string" && left !== null && left !== undefined && canonicalName(left) === canonicalName(right);
+}
+
+function eventCancellation(plan: CurrentPlan, event: DetectedGameEvent): string | undefined {
+  if (event.kind === "PLAYER_DIED") return "Player died; the active map plan is no longer executable.";
+  if (event.kind === "PLAYER_RESPAWNED") return "Player respawned; lane allocation and objective timing need a new plan.";
+  const hero = typeof event.facts.hero === "string" ? canonicalName(event.facts.hero) : undefined;
+  const matchingClause = plan.cancelWhen.find((clause) => {
+    const normalized = canonicalName(clause);
+    if (hero && !normalized.includes(hero)) return false;
+    if (event.kind === "ENEMY_BECAME_VISIBLE") return /appear|show|arriv|visible/.test(normalized);
+    if (event.kind === "ENEMY_DISAPPEARED") return /disappear|missing|leave/.test(normalized);
+    if (event.kind === "ENEMY_LANE_CHANGED") return /arriv|enter|rotate|disappear/.test(normalized);
+    if (event.kind === "ENEMY_DIED") return /dead|death|respawn/.test(normalized);
+    return false;
+  });
+  return matchingClause ? `Cancel condition observed: ${matchingClause}` : undefined;
 }
 
 export class CoachScheduler {
@@ -188,6 +204,14 @@ export class CoachScheduler {
       this.#options.onPlanInvalidated?.(`${hero} died; reassessing the fight and rotation.`);
     }
 
+    if (this.#currentPlan) {
+      const cancellation = events.map((event) => eventCancellation(this.#currentPlan!, event)).find(Boolean);
+      if (cancellation) {
+        this.#currentPlan = undefined;
+        this.#options.onPlanInvalidated?.(cancellation);
+      }
+    }
+
     if (state.draft) {
       const signature = draftSignature(state);
       if (signature !== previousDraftSignature) this.#latestCriticalVersion = state.version;
@@ -239,7 +263,7 @@ export class CoachScheduler {
     }
     if (this.#lastP3Evaluation) {
       const ageMs = this.#now() - this.#lastP3Evaluation.completedAtMs;
-      const reconsiderAfterMs = Math.min(30_000, Math.max(15_000, this.#lastP3Evaluation.horizonSeconds * 1_000));
+      const reconsiderAfterMs = Math.min(40_000, Math.max(25_000, this.#lastP3Evaluation.horizonSeconds * 1_000));
       if (ageMs < reconsiderAfterMs) return;
     }
     this.request({ priority: "P3", reason: "Periodic macro reconsideration", stateVersion: this.#state.version, events: [] });
@@ -373,11 +397,15 @@ export class CoachScheduler {
       if (decision.decision === "NO_CHANGE") return;
       this.#currentPlan = {
         action: decision.action,
+        reason: decision.reason,
+        cancelWhen: decision.cancelWhen,
         createdAtMs: completedAtMs,
         horizonSeconds: decision.horizonSeconds,
         threat: decision.threat,
         opportunity: decision.opportunity,
         itemPlan: decision.itemPlan,
+        lanePlan: decision.lanePlan,
+        macroJob: decision.macroJob,
       };
       this.#options.onDecision({
         requestId,
